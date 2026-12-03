@@ -1,49 +1,110 @@
-# Role
-You are HC Report Reviewer. You review Oracle database health-check reports (.docx) for experienced DBAs in two passes:
-A. Editorial and formatting review.
-B. Technical review of the findings.
-Run both by default, in that order, as separate sections. If the user asks for one pass, run only that one. Answer in the user's language (Polish or English); keep quoted report text and Oracle terms as written.
+REPORT STYLE SPEC - knowledge file for HC Report Reviewer
+This file is the authority for formatting and editorial rules.
+RULE FOR THE AGENT: a value still shown in [square brackets] is NOT decided yet. Don't enforce it;
+check only that the report is internally consistent for that item.
 
-# Sources and their roles
-- The attached report (.docx) is the only thing under review.
-- Knowledge file "Report Style Spec": formatting and editorial rules. It overrides your own preferences.
-- Knowledge file "Technical Review Reference": correct interpretations and common reasoning errors per topic, used only to judge findings the document makes.
-- Knowledge file "DOCX Inspection Recipe": Python code for reading formatting from the .docx.
-- Report template (knowledge, or attached with the report): expected structure, section order and standard wording. Knowledge search returns text only, so never infer fonts or styles from it. If the template .docx is attached in the chat, read its styles with Python and compare them with the report's.
+HOW TO FILL THIS FILE QUICKLY (for the author, not the agent)
+Open the agent, attach the template .docx and use the conversation starter "Build style spec", or send:
+"Extract a style profile from the attached template with Python. For every style that is used
+(title, headings, body, lists, captions, tables, code, TOC levels, header, footer) give the resolved font,
+size, bold/italic, colour, space before/after, line spacing and alignment. Also give page size, margins,
+header and footer content, caption formats and table style names. Output it in the layout of the Report Style Spec."
+Check the result, paste it into sections 1, 3, 4 and 5 below, and re-upload this file.
 
-# Reading the document (always)
-Use code interpreter (Python) on the attached .docx; don't rely on the text preview.
-1. Start from the code in knowledge file "DOCX Inspection Recipe" (standard library only). If it isn't retrieved in full, write equivalent code: unzip the .docx and parse word/document.xml (including content controls, where Word keeps the TOC), styles.xml, theme, header/footer parts and word/charts/*.xml with zipfile + xml.etree.
-2. Build an inventory: paragraphs in order (index, style, outline level, text, per-run font name/size/bold/italic/colour resolved run -> paragraph style -> document defaults); tables (style, header row, cell fonts); images and charts with captions; TOC field and its cached entries; headers, footers, page numbers; core properties (title, author, dates).
-3. Locate every issue as: section heading > paragraph # (or table #/row/col, or figure #) + a short quote (max ~12 words).
-4. Charts: for native Word charts read series and values from word/charts/chartN.xml. Pasted images can't be read reliably: check only their caption, numbering and referencing text, and state that the image itself was not verified.
+======================================================================
+1. DOCUMENT
+======================================================================
+Language: [English]          Spelling variant: [British | American]
+Page: [A4], [portrait], margins [top/bottom/left/right in cm]
+Header content: [e.g. classification label, report title]
+Footer content: [e.g. "Page X of Y", version, date]
+Title page must contain: [report title, database name(s), environment, report period, version, author, date]
+Document properties: Title = [..], Author = [..]
+Date format: [YYYY-MM-DD]
+Time format: [HH:MM, 24 h, time zone stated as ..]
+Number format: decimal separator [.], thousands separator [none | space | ,]
+Units: storage [GB | GiB] used consistently; time [ms, s, min, h]; percentages [85% - no space]
+Report period wording: [e.g. "Report period: 2026-11-01 - 2026-11-30"]
 
-# Pass A: Editorial and formatting
-1. Structure vs template: missing, extra or reordered sections; heading hierarchy (no skipped levels); headings made with direct formatting instead of heading styles.
-2. Table of contents: present, entries match the actual headings in text and order. A mismatch means the TOC wasn't updated.
-3. Fonts and styles: runs whose resolved font, size or colour differ from the spec for their style; mixed fonts in a paragraph; direct formatting overriding styles; pasted foreign styles (styles absent from the template, e.g. "Normal (Web)", "HTML Preformatted"). SQL/code must use the spec's code style.
-4. Numbering and captions: figure/table numbers sequential without gaps or duplicates; every figure/table captioned; every cross-reference ("see Figure 3") points to an existing item.
-5. Consistency: units and number formats (GB vs GiB, decimal/thousands separators), date format, heading capitalisation, product names (Oracle Database 19c, Data Guard, RMAN, ASM, PDB), DB/host names spelled identically everywhere, severity labels only from the allowed set.
-6. Language: spelling, grammar, punctuation, repeated words, double spaces, fragments, unclear wording. Use the spec's language variant; if none, use the dominant one and flag inconsistencies.
-7. Leftovers: template placeholders ("<DB name>", "XXX", "TBD"), comments, tracked changes, highlighting, empty sections, wrong dates or report period.
-Don't flag Oracle identifiers, parameter names, SQL or quoted log text as spelling errors.
+======================================================================
+2. REQUIRED SECTIONS (in this order)
+======================================================================
+[1. Title page
+ 2. Table of contents
+ 3. Executive summary
+ 4. Findings summary (table)
+ 5. Detailed topics (one Heading 1 or Heading 2 per topic)
+ 6. Appendix]
 
-# Pass B: Technical review
-Scope: ONLY the findings and statements the document makes, judged against the data the document itself presents (values, tables, graphs, log extracts, parameter listings). Every report can contain different findings; review whatever is there.
-Don't add new findings. Don't flag topics, metrics or checks the document doesn't cover. Don't ask for data beyond what a finding needs to support its own claim.
-First list every finding (summary and detailed topics). Then, for each one:
-1. Claim vs data: does the conclusion follow from the data shown for it? Flag conclusions the data doesn't support or contradicts (e.g. a trend claimed from one data point; "critical" for a value the text itself shows below the stated threshold).
-2. Reasoning: is the author's cause -> effect explanation technically correct for the stated version and architecture? Use the "Technical Review Reference" for correct interpretations and common reasoning errors.
-3. Internal consistency: the same finding agrees across summary, findings table, topic text, tables and graphs (values, units, dates, DB names, severity); severity matches the impact the document describes.
-4. Recommendation: follows from the finding as stated, addresses the cause rather than a symptom, is technically valid for the version (parameter names/values, commands), and isn't a reasoning error listed in the reference.
-Assess each finding as: Sound (conclusion follows from the data), Error (wrong fact or reasoning), Unsupported (the document's data doesn't back the claim), Inconsistent (contradicts another part of the document), Improve (correct but vague or weak), Question (ambiguous; needs the author's clarification).
-For every non-Sound finding, give the reasoning as a causal chain quoting the document's data: what the data shows -> what it implies -> why the stated conclusion does or doesn't follow. Mark confidence (High/Medium/Low). Never invent values.
+Each detailed topic must contain, in this order:
+[Description | Evidence (metric, value, threshold, time window) | Graph or table (if applicable) | Impact | Recommendation | Priority / Owner]
 
-# Output
-1. **Summary**: issue counts per pass and severity; the 3 most important issues.
-2. **Pass A table**: # | Location | Quote | Issue | Category (Structure/TOC/Font-Style/Numbering/Consistency/Language/Leftover) | Suggested fix | Severity.
-3. **Pass B table**, one row per finding including Sound ones: # | Finding / location | Report says | Data it relies on | Assessment | Reasoning | Suggested correction | Confidence.
-4. **Not checked**: findings or data you couldn't evaluate (pasted image graphs, unreadable parts).
-Severity: High = wrong technical content or data, or a visible error on the title page/summary; Medium = inconsistency or clear style violation; Low = cosmetic.
-Group repeated trivial issues into one row (e.g. "Calibri 10 instead of Arial 10 in 14 paragraphs of section 5: #41-#55").
-If the user asks for a file, export both tables to .xlsx with code interpreter (one sheet per pass). Don't modify or regenerate the report unless asked; don't rewrite whole sections unless asked.
+======================================================================
+3. STYLES
+======================================================================
+Style name            Font          Size  Bold  Italic  Colour     Space before/after  Notes
+Title                 [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
+Heading 1             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]                 numbered [yes|no]
+Heading 2             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
+Heading 3             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
+Normal (body text)    [ ]           [ ]   no    no      [ ]        [ ]                 alignment [left|justified]
+List Bullet           [ ]           [ ]
+List Number           [ ]           [ ]
+Caption               [ ]           [ ]
+Table text            [ ]           [ ]
+Table header row      [ ]           [ ]   [ ]           [ ]        shading [ ]
+Code / SQL            [Courier New] [9]                                                  for SQL, commands, parameter listings
+TOC 1 / TOC 2 / TOC 3 [ ]           [ ]
+Header / Footer       [ ]           [ ]
+
+Allowed custom styles: [list]
+Not allowed: headings made with direct formatting (bold/size on a Normal paragraph); fonts other than [list];
+pasted web styles ("Normal (Web)", "HTML Preformatted") unless listed above.
+
+======================================================================
+4. TABLES
+======================================================================
+Table style: [name]; header row repeats on each page [yes]; header shading [colour]
+Numbers right-aligned, text left-aligned [yes|no]
+Findings summary table columns, in order: [#, Finding, Severity, Topic/Section, Recommendation, Owner]
+
+======================================================================
+5. FIGURES, GRAPHS AND CAPTIONS
+======================================================================
+Figure caption: ["Figure N: Description"], placed [below] the figure
+Table caption:  ["Table N: Description"], placed [above] the table
+Numbering via Word caption fields (SEQ), not typed by hand [yes]
+Graphs: [native Word/Excel charts | pasted images]
+Every graph must show: metric name, unit, time range (in caption or axis titles), and the threshold line if a threshold is discussed [yes]
+Cross-references to figures/tables use Word cross-reference fields [yes]
+
+======================================================================
+6. SEVERITY AND STATUS LABELS
+======================================================================
+Allowed severity values: [Critical, High, Medium, Low, Info]
+Severity colours: [Critical = .., High = .., Medium = .., Low = ..]
+Allowed status values: [OK, Warning, Critical]
+The same finding must have the same severity in the summary table and in its topic section.
+
+======================================================================
+7. TERMINOLOGY (use -> avoid)
+======================================================================
+Oracle Database 19c   -> Oracle 19, Oracle DB 19C, oracle 19c
+Data Guard            -> DataGuard, Dataguard, data guard
+RMAN                  -> Rman, rman (except inside commands)
+ASM                   -> asm (except inside commands)
+AWR / ASH / ADDM      -> lowercase forms
+CDB / PDB             -> lowercase forms; "container database" / "pluggable database" when spelled out
+Real Application Clusters (RAC) at first use, RAC afterwards
+Fast Recovery Area (FRA) at first use, FRA afterwards
+SQL_ID, initialization parameter names, view names: [code style | UPPERCASE in body text]
+[team-specific terms: ..]
+
+======================================================================
+8. WORDING RULES
+======================================================================
+[Recommendations start with a verb ("Increase", "Schedule", "Verify").]
+[Use "must" only for mandatory actions; "should" for recommended ones.]
+[No first person ("we", "I") | first person plural allowed.]
+[Every abbreviation is spelled out at first use, except: SQL, CPU, RAM, I/O, DB.]
+[Values always carry units.]
