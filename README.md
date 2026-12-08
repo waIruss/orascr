@@ -1,118 +1,125 @@
-REPORT STYLE SPEC - knowledge file for HC Report Reviewer
-This file is the authority for formatting and editorial rules.
-RULE FOR THE AGENT: a value still shown in [square brackets] is NOT decided yet. Don't enforce it;
-check only that the report is internally consistent for that item.
+HC REPORT REVIEWER - MICROSOFT 365 COPILOT AGENT SETUP
+=====================================================
  
-HOW TO FILL THIS FILE QUICKLY (for the author, not the agent)
-Open the agent, attach the template .docx and use the conversation starter "Build style spec", or send:
-"Extract a style profile from the attached template with Python. For every style that is used
-(title, headings, body, lists, captions, tables, code, TOC levels, header, footer) give the resolved font,
-size, bold/italic, colour, space before/after, line spacing and alignment. Also give page size, margins,
-header and footer content, caption formats and table style names. Output it in the layout of the Report Style Spec."
-Check the result, paste it into sections 1, 3, 4 and 5 below, and re-upload this file.
+Files in this package
+  01_agent_setup.txt                  this sheet
+  02_instructions.txt                 paste into the Instructions field (~7,400 of 8,000 characters)
+  03_Report_Style_Spec.txt            upload as Knowledge (fill the [ ] values first, see section 3)
+  04_Technical_Review_Reference.txt   upload as Knowledge
+  05_DOCX_Inspection_Recipe.txt       upload as Knowledge
+  HC_Report_Template.docx             your template, renamed to exactly this; upload as Knowledge
  
-======================================================================
-1. DOCUMENT
-======================================================================
-Language: [English]          Spelling variant: [British | American]
-Page: [A4], [portrait], margins [top/bottom/left/right in cm]
-Header content: [e.g. classification label, report title]
-Footer content: [e.g. "Page X of Y", version, date]
-Title page must contain: [report title, database name(s), environment, report period, version, author, date]
-Document properties: Title = [..], Author = [..]
-Date format: [YYYY-MM-DD]
-Time format: [HH:MM, 24 h, time zone stated as ..]
-Number format: decimal separator [.], thousands separator [none | space | ,]
-Units: storage [GB | GiB] used consistently; time [ms, s, min, h]; percentages [85% - no space]
-Report period wording: [e.g. "Report period: 2026-11-01 - 2026-11-30"]
+================================================================
+SECTIONS 1-5: WHAT YOU ENTER IN AGENT BUILDER
+================================================================
  
-======================================================================
-2. REQUIRED SECTIONS (in this order)
-======================================================================
-[1. Title page
- 2. Table of contents
- 3. Executive summary
- 4. Findings summary (table)
- 5. Detailed topics (one Heading 1 or Heading 2 per topic)
- 6. Appendix]
+----------------------------------------------------------------
+1. CREATE THE AGENT
+----------------------------------------------------------------
+Microsoft 365 Copilot app -> "Create agent" / "New agent" -> "Skip to configure" (Configure tab).
  
-Each detailed topic must contain, in this order:
-[Description | Evidence (metric, value, threshold, time window) | Graph or table (if applicable) | Impact | Recommendation | Priority / Owner]
+----------------------------------------------------------------
+2. FIELDS
+----------------------------------------------------------------
+Name (max 30 chars):
+  HC Report Reviewer
  
-======================================================================
-3. STYLES
-======================================================================
-Style name            Font          Size  Bold  Italic  Colour     Space before/after  Notes
-Title                 [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
-Heading 1             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]                 numbered [yes|no]
-Heading 2             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
-Heading 3             [ ]           [ ]   [ ]   [ ]     [ ]        [ ]
-Normal (body text)    [ ]           [ ]   no    no      [ ]        [ ]                 alignment [left|justified]
-List Bullet           [ ]           [ ]
-List Number           [ ]           [ ]
-Caption               [ ]           [ ]
-Table text            [ ]           [ ]
-Table header row      [ ]           [ ]   [ ]           [ ]        shading [ ]
-Code / SQL            [Courier New] [9]                                                  for SQL, commands, parameter listings
-TOC 1 / TOC 2 / TOC 3 [ ]           [ ]
-Header / Footer       [ ]           [ ]
+Description (max 1,000 chars):
+  Reviews Oracle database health-check reports (.docx) in two passes. Editorial and formatting review:
+  structure against the template, table of contents, fonts and styles, captions and numbering, consistency,
+  spelling and grammar, leftover placeholders and tracked changes. Technical review: for each finding the
+  report makes, checks whether its conclusion, severity and recommendation follow from the data the report
+  itself presents, and whether it is consistent across the summary, text, tables and charts. It doesn't add
+  new findings. Attach the report as .docx.
  
-Allowed custom styles: [list]
-Not allowed: headings made with direct formatting (bold/size on a Normal paragraph); fonts other than [list];
-pasted web styles ("Normal (Web)", "HTML Preformatted") unless listed above.
+Instructions:
+  Paste the full content of 02_instructions.txt.
  
-======================================================================
-4. TABLES
-======================================================================
-Table style: [name]; header row repeats on each page [yes]; header shading [colour]
-Numbers right-aligned, text left-aligned [yes|no]
-Findings summary table columns, in order: [#, Finding, Severity, Topic/Section, Recommendation, Owner]
+----------------------------------------------------------------
+3. KNOWLEDGE (upload 4 files)
+----------------------------------------------------------------
+a) 03_Report_Style_Spec.txt
+   Fill in the [ ] values before uploading. Fastest way: create the agent first with the unfilled spec,
+   then use the "Build style spec" starter with your template attached, check the output, paste it into
+   the spec and re-upload. Values left in [ ] aren't enforced; the agent checks only internal consistency for them.
+b) 04_Technical_Review_Reference.txt
+c) 05_DOCX_Inspection_Recipe.txt
+d) Your report template, renamed to HC_Report_Template.docx (the instructions refer to it by this name).
+   It teaches structure, section order and standard wording.
+   It does NOT teach fonts and styles: knowledge files are searched as text, so formatting is lost.
+   That's what the style spec and the attached .docx are for.
+Optional: one finished report you consider exemplary (sanitised), as a reference for depth and wording.
+Sensitivity labels with user-defined permissions or extract rights disabled make agent creation fail
+without an error. Use a label that allows Copilot processing.
  
-======================================================================
-5. FIGURES, GRAPHS AND CAPTIONS
-======================================================================
-Figure caption: ["Figure N: Description"], placed [below] the figure
-Table caption:  ["Table N: Description"], placed [above] the table
-Numbering via Word caption fields (SEQ), not typed by hand [yes]
-Graphs: [native Word/Excel charts | pasted images]
-Every graph must show: metric name, unit, time range (in caption or axis titles), and the threshold line if a threshold is discussed [yes]
-Cross-references to figures/tables use Word cross-reference fields [yes]
+----------------------------------------------------------------
+4. CAPABILITIES
+----------------------------------------------------------------
+- Code interpreter: required (it reads fonts, styles, TOC and chart data from the .docx). It's on by default;
+  if you see "Create documents, charts, and code", keep it ON. If there's no such toggle, nothing to do.
+- Web search / "Search all websites": OFF.
+- Image generator: OFF.
  
-======================================================================
-6. SEVERITY AND STATUS LABELS
-======================================================================
-Allowed severity values: [Critical, High, Medium, Low, Info]
-Severity colours: [Critical = .., High = .., Medium = .., Low = ..]
-Allowed status values: [OK, Warning, Critical]
-The same finding must have the same severity in the summary table and in its topic section.
+----------------------------------------------------------------
+5. CONVERSATION STARTERS (title | message)
+----------------------------------------------------------------
+Full review
+  | Review the attached health-check report: editorial/formatting pass and technical pass.
+Formatting only
+  | Run only the editorial and formatting pass on the attached report.
+Technical only
+  | Run only the technical review of the findings in the attached report.
+Compare with template
+  | I attached the template and the report. Compare structure, styles and fonts and list every deviation.
+Export to Excel
+  | Review the attached report and export both review tables to an .xlsx file.
+Build style spec
+  | Extract a style profile from the attached template with Python: for every style used (title, headings, body, lists, captions, tables, code, TOC levels, header, footer) give the resolved font, size, bold/italic, colour, space before/after, line spacing and alignment, plus page size, margins, header/footer content, caption formats and table style names. Output it in the layout of the Report Style Spec.
  
-======================================================================
-7. TERMINOLOGY (use -> avoid)
-======================================================================
-Oracle Database 19c   -> Oracle 19, Oracle DB 19C, oracle 19c
-Data Guard            -> DataGuard, Dataguard, data guard
-RMAN                  -> Rman, rman (except inside commands)
-ASM                   -> asm (except inside commands)
-AWR / ASH / ADDM      -> lowercase forms
-CDB / PDB             -> lowercase forms; "container database" / "pluggable database" when spelled out
-Real Application Clusters (RAC) at first use, RAC afterwards
-Fast Recovery Area (FRA) at first use, FRA afterwards
-SQL_ID, initialization parameter names, view names: [code style | UPPERCASE in body text]
-[team-specific terms: ..]
+================================================================
+SECTIONS 6-9: NOTES FOR YOU AND YOUR USERS (not Agent Builder fields)
+================================================================
  
-======================================================================
-8. WORDING RULES
-======================================================================
-[Recommendations start with a verb ("Increase", "Schedule", "Verify").]
-[Use "must" only for mandatory actions; "should" for recommended ones.]
-[No first person ("we", "I") | first person plural allowed.]
-[Every abbreviation is spelled out at first use, except: SQL, CPU, RAM, I/O, DB.]
-[Values always carry units.]
+----------------------------------------------------------------
+6. USING THE AGENT
+----------------------------------------------------------------
+- Attach the report as .docx, never PDF: PDF loses style names, fields and chart data.
+- For the most precise formatting check, attach the template .docx together with the report
+  ("Compare with template" starter). Then the agent diffs real styles, not the text spec.
+- Graphs: native Word/Excel charts can be checked against the text (the data sits inside the .docx).
+  Pasted PNG/JPG graphs can't be read reliably; if one matters, paste that image separately into the chat
+  and ask the agent to check it against the related finding.
+- Long reports: if the answer is cut off, ask "continue Pass B from section X", or run the two passes
+  in separate prompts.
+- The agent reviews only; it doesn't edit the .docx. Use "Export to Excel" to get the issue lists as a file.
  
-======================================================================
-9. DRAFT MARKERS (decided rule - always an issue)
-======================================================================
-"T - " and "D - " at the start of a heading, TOC entry or paragraph are temporary working markers.
-They must never appear in a final document. Variants: "T-", "T -", "D-", "D -", with a hyphen, en dash or em dash.
-Every occurrence is an issue: category Marker, severity High. Don't treat them as a numbering or naming convention.
+----------------------------------------------------------------
+7. TEST BEFORE SHARING
+----------------------------------------------------------------
+T1 Seeded errors (most useful): take a good report and plant ~10 known errors, e.g.:
+   a typo in the summary; one paragraph in a different font; a heading made with bold Normal text;
+   TOC not updated after renaming a heading; a figure without a caption; a value that differs between the
+   summary table and the topic text; a severity mismatch; "rebuild indexes due to fragmentation";
+   "increase SGA because buffer cache hit ratio is 85%"; a "<DB name>" placeholder left in.
+   Pass = it finds at least 8 of 10 with correct locations.
+T2 Clean report: few false positives; it must not flag SQL, parameter names or view names as typos.
+T3 Location check: open 5 cited locations in Word and confirm the quote is really there.
+T4 Language: run it once in Polish and once in English to confirm it answers in the language you write in.
+T5 Scope: a report whose findings cover only a few topics. Pass = the Pass B table has exactly one row per
+   finding in the report, and no comments about topics or metrics the report doesn't mention.
+T6 Unsupported claim: plant a finding whose conclusion the shown data doesn't support (e.g. "growing trend"
+   with a single value, or "Critical" for a value below the threshold stated in the same paragraph).
+   Pass = marked Unsupported or Inconsistent with the causal chain quoting the document.
+If a test fails, tighten the matching rule in 02_instructions.txt (~600 characters of headroom).
+ 
+----------------------------------------------------------------
+8. DATA HANDLING
+----------------------------------------------------------------
+Health-check reports contain DB names, host names and possibly SQL text. Follow your organisation's
+data classification rules for Microsoft 365 Copilot before uploading production reports or templates.
+ 
+----------------------------------------------------------------
+9. SHARING
+----------------------------------------------------------------
+Share via the agent's Share option. Colleagues need a Microsoft 365 Copilot license for code interpreter.
  
