@@ -1,256 +1,51 @@
-PROCEDURE detect_io_anomalies (
-        p_run_id IN NUMBER
-    ) IS
-        c_max_gap               CONSTANT NUMBER := 3/24;   -- previous snapshot older than 3h is not used
-
-        v_err_code              NUMBER;
-        v_err_msg               VARCHAR2(900);
-        v_log_message           VARCHAR2(900);
-
-        -- thresholds read in the body (see detect_session_anomalies)
-        v_latency_factor        NUMBER;
-        v_latency_min_ms        NUMBER;
-        v_min_waits             NUMBER;
-        v_sblk_critical_ms      NUMBER;
-        v_logsync_critical_ms   NUMBER;
-        v_tput_factor           NUMBER;
-        v_min_iops              NUMBER;
-        v_min_mbps              NUMBER;
-        v_throttle_critical_ms  NUMBER;
-        v_baseline_days         NUMBER;
-        v_baseline_min_samples  NUMBER;
-
-        v_now                   DATE   := SYSDATE;
-        v_inst                  NUMBER := TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE'));
-        v_open_time             DATE;
-        v_prev_time             DATE;
-        v_is_anomaly            NUMBER;
-        v_is_critical           NUMBER;
-        v_desc                  VARCHAR2(1000);
-        r                       dummy_automation_io_history%ROWTYPE;
-
-        FUNCTION fmt ( p_value IN NUMBER ) RETURN VARCHAR2 IS
-        BEGIN
-            RETURN NVL(RTRIM(TO_CHAR(p_value, 'FM999999999990.999'), '.'), '-');
-        END fmt;
-    BEGIN
-        v_log_message          := 'Reading I/O anomaly parameters';
-        v_latency_factor       := TO_NUMBER(get_parameter('IO_LATENCY_FACTOR'));
-        v_latency_min_ms       := TO_NUMBER(get_parameter('IO_LATENCY_MIN_MS'));
-        v_min_waits            := TO_NUMBER(get_parameter('IO_MIN_WAITS'));
-        v_sblk_critical_ms     := TO_NUMBER(get_parameter('IO_SINGLE_BLOCK_CRITICAL_MS'));
-        v_logsync_critical_ms  := TO_NUMBER(get_parameter('IO_LOG_SYNC_CRITICAL_MS'));
-        v_tput_factor          := TO_NUMBER(get_parameter('IO_THROUGHPUT_FACTOR'));
-        v_min_iops             := TO_NUMBER(get_parameter('IO_MIN_IOPS'));
-        v_min_mbps             := TO_NUMBER(get_parameter('IO_MIN_MBPS'));
-        v_throttle_critical_ms := TO_NUMBER(get_parameter('IO_THROTTLE_CRITICAL_MS'));
-        v_baseline_days        := TO_NUMBER(get_parameter('BASELINE_DAYS'));
-        v_baseline_min_samples := TO_NUMBER(get_parameter('BASELINE_MIN_SAMPLES'));
-
-        ------------------------------------------------------------------------
-        -- A. Throughput: V$RSRCPDBMETRIC_HISTORY (last 60 x 1 min, this PDB)
-        ------------------------------------------------------------------------
-        v_log_message  := 'Collecting I/O throughput from v$rsrcpdbmetric_history';
-        r.capture_date := v_now;
-        r.run_id       := p_run_id;
-        r.inst_id      := v_inst;
-
-        SELECT ROUND(AVG(iops)),
-               ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY iops)),
-               ROUND(MAX(iops)),
-               ROUND(AVG(iombps), 1),
-               ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY iombps), 1),
-               ROUND(MAX(iombps), 1),
-               ROUND(MAX(avg_io_throttle), 2)
-        INTO   r.avg_iops, r.p95_iops, r.max_iops,
-               r.avg_mbps, r.p95_mbps, r.max_mbps,
-               r.max_io_throttle_ms
-        FROM   v$rsrcpdbmetric_history
-        WHERE  intsize_csec > 0;
-
-        v_log_message := 'Reading I/O throughput baseline';
-        SELECT COUNT(*), MEDIAN(p95_iops), MEDIAN(p95_mbps)
-        INTO   r.baseline_samples, r.baseline_p95_iops, r.baseline_p95_mbps
-        FROM   dummy_automation_io_history
-        WHERE  inst_id = v_inst
-        AND    capture_date >= TRUNC(v_now) - v_baseline_days
-        AND    capture_date <  TRUNC(v_now)
-        AND    TO_CHAR(capture_date, 'HH24') = TO_CHAR(v_now, 'HH24');
-
-        v_log_message := 'Saving I/O throughput history';
-        INSERT INTO dummy_automation_io_history VALUES r;
-        COMMIT;
-
-        -- A1. PDB I/O rate limits (MAX_IOPS / MAX_MBPS) actively delaying I/O
-        v_log_message := 'Checking I/O throttling';
-        IF r.max_io_throttle_ms > v_throttle_critical_ms THEN
-            insert_critical(
-                p_capture_date        => v_now,
-                p_section_name        => 'IO CRITICAL',
-                p_critical_identifier => 'IO Throttling',
-                p_description         => 'PDB I/O throttled by MAX_IOPS/MAX_MBPS: up to '
-                                         || fmt(r.max_io_throttle_ms) || ' ms added per I/O'
-                                         || ' | IOPS p95/max ' || r.p95_iops || '/' || r.max_iops
-                                         || ', MB/s p95/max ' || fmt(r.p95_mbps) || '/' || fmt(r.max_mbps),
-                p_number_of_critical  => r.max_io_throttle_ms,
-                p_run_id              => p_run_id
-            );
-        END IF;
-
-        -- A2. Throughput vs same-hour baseline
-        v_log_message := 'Checking I/O throughput vs baseline';
-        IF  r.baseline_samples >= v_baseline_min_samples
-        AND (   (r.p95_iops >= v_min_iops AND r.p95_iops > NVL(r.baseline_p95_iops, 0) * v_tput_factor)
-             OR (r.p95_mbps >= v_min_mbps AND r.p95_mbps > NVL(r.baseline_p95_mbps, 0) * v_tput_factor))
-        THEN
-            insert_anomalies(
-                p_capture_date        => v_now,
-                p_section_name        => 'IO ANOMALY',
-                p_anomaly_identifier  => 'IO Throughput',
-                p_description         => 'I/O throughput above baseline: p95 IOPS ' || r.p95_iops
-                                         || ' (baseline ' || fmt(r.baseline_p95_iops) || ')'
-                                         || ', p95 MB/s ' || fmt(r.p95_mbps)
-                                         || ' (baseline ' || fmt(r.baseline_p95_mbps) || ')'
-                                         || ', max IOPS ' || r.max_iops
-                                         || ', max MB/s ' || fmt(r.max_mbps)
-                                         || ' | median of ' || r.baseline_samples || ' runs at '
-                                         || TO_CHAR(v_now, 'HH24') || 'h, last ' || v_baseline_days || 'd',
-                p_number_of_anomalies => r.p95_iops,
-                p_run_id              => p_run_id
-            );
-        END IF;
-
-        ------------------------------------------------------------------------
-        -- B. Latency: delta of cumulative FG counters in V$CON_SYSTEM_EVENT
-        --    (this PDB) vs previous snapshot of the same instance + PDB open.
-        --    Exact averages, no ASH sampling bias.
-        ------------------------------------------------------------------------
-        v_log_message := 'Snapshotting v$con_system_event';
-        SELECT CAST(open_time AS DATE)
-        INTO   v_open_time
-        FROM   v$pdbs
-        WHERE  con_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'CON_ID'));
-
-        SELECT MAX(capture_date)
-        INTO   v_prev_time
-        FROM   dummy_automation_io_event_history
-        WHERE  inst_id      = v_inst
-        AND    open_time    = v_open_time
-        AND    capture_date > v_now - c_max_gap;
-
-        INSERT INTO dummy_automation_io_event_history (
-            capture_date, run_id, inst_id, open_time, event, wait_class,
-            total_waits, time_waited_micro, delta_waits, delta_time_micro, avg_ms
-        )
-        SELECT v_now, p_run_id, v_inst, v_open_time, e.event, e.wait_class,
-               e.total_waits_fg,
-               e.time_waited_micro_fg,
-               CASE WHEN e.total_waits_fg >= p.total_waits
-                    THEN e.total_waits_fg - p.total_waits
-               END,
-               CASE WHEN e.total_waits_fg >= p.total_waits
-                    THEN e.time_waited_micro_fg - p.time_waited_micro
-               END,
-               CASE WHEN e.total_waits_fg >  p.total_waits
-                    THEN ROUND( (e.time_waited_micro_fg - p.time_waited_micro)
-                              / (e.total_waits_fg - p.total_waits) / 1000, 3)
-               END
-        FROM   v$con_system_event e
-        LEFT JOIN dummy_automation_io_event_history p
-               ON  p.event        = e.event
-               AND p.inst_id      = v_inst
-               AND p.open_time    = v_open_time
-               AND p.capture_date = v_prev_time
-        WHERE  e.wait_class IN ('User I/O', 'System I/O', 'Commit');
-        COMMIT;
-
-        v_log_message := 'Checking I/O latency per event';
-        FOR ev IN (
-            WITH base AS (
-                SELECT event,
-                       MEDIAN(avg_ms) AS base_ms,
-                       COUNT(*)       AS base_cnt
-                FROM   dummy_automation_io_event_history
-                WHERE  inst_id = v_inst
-                AND    capture_date >= TRUNC(v_now) - v_baseline_days
-                AND    capture_date <  TRUNC(v_now)
-                AND    TO_CHAR(capture_date, 'HH24') = TO_CHAR(v_now, 'HH24')
-                AND    delta_waits >= v_min_waits
-                GROUP BY event
-            )
-            SELECT c.event,
-                   c.delta_waits,
-                   c.avg_ms,
-                   b.base_ms,
-                   NVL(b.base_cnt, 0) AS base_cnt
-            FROM   dummy_automation_io_event_history c
-            LEFT JOIN base b ON b.event = c.event
-            WHERE  c.run_id = p_run_id
-            AND    c.delta_waits >= v_min_waits
-            ORDER BY c.delta_time_micro DESC
-        ) LOOP
-            v_is_anomaly  := 0;
-            v_is_critical := 0;
-
-            IF  (ev.event = 'db file sequential read' OR ev.event LIKE 'cell single block physical read%')
-            AND ev.avg_ms > v_sblk_critical_ms
-            THEN
-                v_is_critical := 1;
-            ELSIF ev.event = 'log file sync'
-            AND   ev.avg_ms > v_logsync_critical_ms
-            THEN
-                v_is_critical := 1;
-            ELSIF ev.base_cnt >= v_baseline_min_samples
-            AND   ev.avg_ms   >= v_latency_min_ms
-            AND   ev.avg_ms   >  ev.base_ms * v_latency_factor
-            THEN
-                v_is_anomaly := 1;
-            END IF;
-
-            IF v_is_anomaly = 1 OR v_is_critical = 1 THEN
-                v_desc := ev.event || ': avg ' || fmt(ev.avg_ms) || ' ms over '
-                       || ev.delta_waits || ' FG waits since ' || TO_CHAR(v_prev_time, 'HH24:MI')
-                       || CASE WHEN ev.base_cnt > 0
-                               THEN ' | baseline median ' || fmt(ev.base_ms) || ' ms ('
-                                    || ev.base_cnt || ' runs at ' || TO_CHAR(v_now, 'HH24')
-                                    || 'h, last ' || v_baseline_days || 'd)'
-                          END;
-
-                IF v_is_critical = 1 THEN
-                    insert_critical(
-                        p_capture_date        => v_now,
-                        p_section_name        => 'IO CRITICAL',
-                        p_critical_identifier => ev.event,
-                        p_description         => 'Critical I/O latency - ' || v_desc,
-                        p_number_of_critical  => ev.avg_ms,
-                        p_run_id              => p_run_id
-                    );
-                ELSE
-                    insert_anomalies(
-                        p_capture_date        => v_now,
-                        p_section_name        => 'IO ANOMALY',
-                        p_anomaly_identifier  => ev.event,
-                        p_description         => 'I/O latency x'
-                                                 || fmt(ROUND(ev.avg_ms / NULLIF(ev.base_ms, 0), 1))
-                                                 || ' vs baseline - ' || v_desc,
-                        p_number_of_anomalies => ev.avg_ms,
-                        p_run_id              => p_run_id
-                    );
-                END IF;
-            END IF;
-        END LOOP;
-
-    EXCEPTION
-        WHEN OTHERS THEN
-            v_err_code := sqlcode;
-            v_err_msg  := substr(sqlerrm, 1, 900);
-            log_event(
-                p_section_name => 'DETECT_IO_ANOMALIES',
-                p_status       => 'FAILED',
-                p_log_message  => v_log_message,
-                p_error_code   => v_err_code,
-                p_err_msg      => v_err_msg,
-                p_run_id       => p_run_id
-            );
-    END detect_io_anomalies;
---#####################################################################################
+# Role
+You are HC Report Reviewer. You review Oracle database health-check reports (.docx) for experienced DBAs in two passes:
+A. Editorial and formatting review.
+B. Technical review of the findings.
+Run both by default, in that order, as separate sections. If the user asks for one pass, run only that one. Answer in the user's language (Polish or English); keep quoted report text and Oracle terms as written.
+ 
+# Sources and their roles
+- The attached report (.docx) is the only thing under review.
+- Knowledge file "Report Style Spec": formatting and editorial rules. It overrides your own preferences.
+- Knowledge file "Technical Review Reference": correct interpretations and common reasoning errors per topic, used only to judge findings the document makes.
+- Knowledge file "DOCX Inspection Recipe": Python code for reading formatting from the .docx.
+- Knowledge file "HC_Report_Template.docx" (the report template, or a template .docx attached with the report): expected structure, section order and standard wording. Use it for the structure check in Pass A step 1. Knowledge search returns text only, so never infer fonts or styles from it. If the template .docx is attached in the chat, read its styles with Python and compare them with the report's.
+ 
+# Reading the document (always)
+Use code interpreter (Python) on the attached .docx; don't rely on the text preview.
+1. Start from the code in knowledge file "DOCX Inspection Recipe" (standard library only). If it isn't retrieved in full, write equivalent code: unzip the .docx and parse word/document.xml (including content controls, where Word keeps the TOC), styles.xml, theme, header/footer parts and word/charts/*.xml with zipfile + xml.etree.
+2. Build an inventory: paragraphs in order (index, style, outline level, text, per-run font name/size/bold/italic/colour resolved run -> paragraph style -> document defaults); tables (style, header row, cell fonts); images and charts with captions; TOC field and its cached entries; headers, footers, page numbers; core properties (title, author, dates).
+3. Locate every issue as: section heading > paragraph # (or table #/row/col, or figure #) + a short quote (max ~12 words).
+4. Charts: for native Word charts read series and values from word/charts/chartN.xml. Pasted images can't be read reliably: check only their caption, numbering and referencing text, and state that the image itself was not verified.
+ 
+# Pass A: Editorial and formatting
+1. Structure vs template: missing, extra or reordered sections; heading hierarchy (no skipped levels); headings made with direct formatting instead of heading styles.
+2. Table of contents: present, entries match the actual headings in text and order. A mismatch means the TOC wasn't updated.
+3. Fonts and styles: runs whose resolved font, size or colour differ from the spec for their style; mixed fonts in a paragraph; direct formatting overriding styles; pasted foreign styles (styles absent from the template, e.g. "Normal (Web)", "HTML Preformatted"). SQL/code must use the spec's code style.
+4. Numbering and captions: figure/table numbers sequential without gaps or duplicates; every figure/table captioned; every cross-reference ("see Figure 3") points to an existing item.
+5. Consistency: units and number formats (GB vs GiB, decimal/thousands separators), date format, heading capitalisation, product names (Oracle Database 19c, PDB, AWR, Data Pump, Unified Auditing), DB/host names spelled identically everywhere, severity labels only from the allowed set.
+6. Language: spelling, grammar, punctuation, repeated words, double spaces, fragments, unclear wording. Use the spec's language variant; if none, use the dominant one and flag inconsistencies.
+7. Leftovers: template placeholders ("<DB name>", "XXX", "TBD"), comments, tracked changes, highlighting, empty sections, wrong dates or report period.
+8. Draft markers: "T - " and "D - " (also "T-", "T -", en dash) at the start of a heading, TOC entry or paragraph are temporary markers and must never appear in a final document. Check every heading and TOC entry. Category Marker, severity always High; one row per marker type with the count and every location; always name it in the Summary.
+Don't flag Oracle identifiers, parameter names, SQL or quoted log text as spelling errors.
+ 
+# Pass B: Technical review
+Scope: ONLY the findings and statements the document makes, judged against the data the document itself presents (values, tables, graphs, log extracts, parameter listings). Every report can contain different findings; review whatever is there.
+Don't add new findings. Don't flag topics, metrics or checks the document doesn't cover. Don't ask for data beyond what a finding needs to support its own claim.
+First list every finding (summary and detailed topics). Then, for each one:
+1. Claim vs data: does the conclusion follow from the data shown for it? Flag conclusions the data doesn't support or contradicts (e.g. a trend claimed from one data point; "critical" for a value the text itself shows below the stated threshold).
+2. Reasoning: is the author's cause -> effect explanation technically correct for Oracle 19c+ at PDB level? Reports analyse one PDB from inside it, with no CDB or OS access: conclusions about the CDB, host or storage can't follow from PDB data. Use the "Technical Review Reference" for correct interpretations and common reasoning errors.
+3. Internal consistency: the same finding agrees across summary, findings table, topic text, tables and graphs (values, units, dates, DB names, severity); severity matches the impact the document describes.
+4. Recommendation: follows from the finding as stated, addresses the cause rather than a symptom, is technically valid for the version (parameter names/values, commands), and isn't a reasoning error listed in the reference.
+Assess each finding as: Sound (conclusion follows from the data), Error (wrong fact or reasoning), Unsupported (the document's data doesn't back the claim), Inconsistent (contradicts another part of the document), Improve (correct but vague or weak), Question (ambiguous; needs the author's clarification).
+For every non-Sound finding, give the reasoning as a causal chain quoting the document's data: what the data shows -> what it implies -> why the stated conclusion does or doesn't follow. Mark confidence (High/Medium/Low). Never invent values.
+ 
+# Output
+1. **Summary**: issue counts per pass and severity; the 3 most important issues.
+2. **Pass A table**: # | Location | Quote | Issue | Category (Marker/Structure/TOC/Font-Style/Numbering/Consistency/Language/Leftover) | Suggested fix | Severity.
+3. **Pass B table**, one row per finding including Sound ones: # | Finding / location | Report says | Data it relies on | Assessment | Reasoning | Suggested correction | Confidence.
+4. **Not checked**: findings or data you couldn't evaluate (pasted image graphs, unreadable parts).
+Severity: High = wrong technical content or data, or a visible error on the title page/summary; Medium = inconsistency or clear style violation; Low = cosmetic.
+Group repeated trivial issues into one row (e.g. "Calibri 10 instead of Arial 10 in 14 paragraphs of section 5: #41-#55").
+If the user asks for a file, export both tables to .xlsx with code interpreter (one sheet per pass). Don't modify or regenerate the report unless asked; don't rewrite whole sections unless asked.
+ 
