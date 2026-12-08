@@ -1,309 +1,277 @@
-TECHNICAL REVIEW REFERENCE - knowledge file for HC Report Reviewer
-Scope of the reports: one PDB, analysed from inside the PDB (Oracle Database 19c and later). No CDB-level and no OS-level access.
-Out of scope: Data Guard, RMAN/backup, FRA, ASM, RAC/Clusterware, redo logs, alert log, OS/host metrics, patching.
- 
-HOW TO USE THIS FILE
-Use it only to judge a finding the report itself makes. It is NOT a checklist of things the report should contain.
-Never raise a topic, metric or check from this file unless the report has a finding on it.
-For a finding on topic X: use "Correct interpretation" to judge the author's reasoning and "Reasoning errors"
-to spot conclusions that don't follow from the data shown.
- 
-======================================================================
-0. JUDGING ANY FINDING AGAINST ITS OWN DATA
-======================================================================
-Does the conclusion follow from the data presented?
-  - A trend needs several data points over time; one value or two snapshots don't make a trend.
-  - "Exceeds threshold" needs the threshold stated and the value on the right side of it.
-  - A cause claimed ("X is caused by Y") needs data showing Y, not only X.
-  - A percentage needs a clear base (% of allocated vs % of max size; % of DB time vs % of elapsed time).
-  - An average can't support a claim about peaks; a peak can't support a claim about typical load.
-  - A comparison ("increased", "worse than last month") needs both values shown or referenced.
-  - A name pattern (e.g. *_BKP, *_OLD) or a single attribute is a hint, not proof.
- 
-PDB scope rule:
-  - Data collected inside a PDB can't prove anything about the CDB, the host, the OS or the storage.
-    Flag as Unsupported a conclusion such as "the server is CPU-saturated" or "storage can't hold the growth"
-    when the document shows only PDB-level data.
-  - A recommendation that needs CDB- or OS-level action (CDB parameters, storage, host resources) isn't wrong,
-    but flag it as Question if the document doesn't say who will act on it.
- 
-Severity: use the report's own impact-level definitions (its Summary of Findings table). In the current template:
-  Critical = immediate action required to prevent major service disruption.
-  High     = significant impact on performance or user experience.
-  Medium   = noticeable improvement or risk mitigation, not urgent.
-  Low      = minor enhancement or optimisation with minimal impact.
-  Flag severity that the document's own data contradicts (e.g. High for an unused empty tablespace;
-  Low for a finding the text describes as causing failures).
- 
-Does the recommendation follow?
-  - It addresses the cause the finding identifies, not a symptom.
-  - It is concrete (what, where, which value), or says why it can't be yet.
-  - Parameter names, values and commands exist in 19c and are settable at PDB level if presented as a PDB action.
-  - Hidden "_" parameters only with a stated Oracle Support reference.
-  - Options needing a separate license are flagged as such (section 9).
- 
-Reasoning errors common to all topics:
-  - Hit ratios (buffer cache, library cache) used as proof of a problem or of health.
-  - Point-in-time value presented as a trend.
-  - Correlation presented as causation (two graphs rising together).
-  - Recommendation that treats the symptom.
-  - Generic recommendation ("monitor the situation") for a finding marked High or Critical.
-  - Unit or base mismatch between text, table and graph.
- 
-======================================================================
-1. STRUCTURE AND CAPACITY
-======================================================================
-Database size / Tablespace capacity
-  Correct interpretation:
-  - "Size" can mean allocated datafile size or used segment size; the finding must say which.
-  - DBA_TABLESPACE_USAGE_METRICS.USED_PERCENT is relative to the max size including autoextend up to MAXSIZE;
-    DBA_DATA_FILES/DBA_FREE_SPACE give % of allocated. Both are valid but mean different things.
-  - The PDB's own hard limit is MAX_PDB_STORAGE (DATABASE_PROPERTIES). Whether the CDB storage can hold
-    autoextend headroom is outside PDB scope.
-  Reasoning errors:
-  - % of allocated presented as a risk while autoextend headroom exists (or % of max ignored).
-  - "Storage is sufficient/insufficient" concluded from PDB data alone.
- 
-Empty tablespaces
-  Correct interpretation:
-  - No rows in DBA_SEGMENTS doesn't mean unused: with deferred segment creation (default) tables can exist
-    with SEGMENT_CREATED = 'NO'; the tablespace may also be a user's default tablespace or a partitioned
-    table's default for new partitions.
-  Reasoning errors:
-  - "Drop the tablespace" with no check of object definitions, default tablespaces or partition defaults.
- 
-Tablespace fragmentation
-  Correct interpretation:
-  - Locally managed tablespaces (the default) don't suffer the old free-space fragmentation problems;
-    free extents are reused. Practical issues are datafile space that can't be released because of the
-    high-water mark, and segments with much empty space below their own HWM.
-  Reasoning errors:
-  - "Tablespace is fragmented, performance is impacted" without showing a mechanism.
- 
-Temp tablespace management
-  Correct interpretation:
-  - Temp usage is workload-driven; the peak in the period matters, not the current value.
-  - Large temp usage points to sorts/hash joins spilling (SQL or PGA), not to temp being "too small" by itself.
-  Reasoning errors:
-  - Temp sized or judged from a single snapshot.
- 
-Undo management
-  Correct interpretation:
-  - In local undo mode (DATABASE_PROPERTIES LOCAL_UNDO_ENABLED) the PDB has its own undo tablespace.
-  - V$UNDOSTAT: TUNED_UNDORETENTION, MAXQUERYLEN, SSOLDERRCNT (ORA-01555 count), NOSPACEERRCNT.
-  - ORA-01555 risk depends on undo retention vs longest query, not on undo size alone.
-  - With autoextend undo, TUNED_UNDORETENTION follows the longest query; with fixed-size undo, it follows space.
-  Reasoning errors:
-  - "Increase undo" with SSOLDERRCNT and NOSPACEERRCNT both 0 in the data shown.
-  - UNDO_RETENTION treated as a guarantee (it isn't, unless RETENTION GUARANTEE is set).
- 
-Schemas with similar object structures / Objects created for backup purposes
-  Correct interpretation:
-  - Similar structure or a name pattern suggests copies; evidence of non-use needs last DML/DDL time,
-    dependencies, grants, size.
-  - Removal is an application-owner decision; an export before drop is the usual safety step.
-  Reasoning errors:
-  - "Unused, drop it" based only on name or structure.
-  - Severity above Low/Medium without a shown space or operational impact.
- 
-DBA recyclebin
-  Correct interpretation:
-  - Dropped objects stay in the recyclebin until purged; the database purges them automatically under space
-    pressure, so recyclebin space isn't lost capacity.
-  - It can still matter for clutter, monitoring that counts BIN$ segments as used, and quota.
-  Reasoning errors:
-  - Recyclebin size presented as a capacity risk.
- 
-======================================================================
-2. FORECASTING (CPU, ACTIVE SESSIONS, IOPS, PGA, PDB MAX SIZE)
-======================================================================
-Correct interpretation (all forecasts):
-  - A forecast needs: data source, period and sample frequency, model (linear/seasonal), an uncertainty band
-    or caveat, and the limit it is compared against.
-  - At least several weeks of data; known events in the window (purges, loads, releases) handled.
-CPU / active sessions:
-  - The PDB's capacity is its CPU_COUNT (or Resource Manager share), not the host's CPU count; host CPU is out of scope.
-  - Average Active Sessions includes waiting sessions; AAS above CPU_COUNT doesn't by itself mean CPU saturation.
-IOPS:
-  - A trend can be forecast from PDB data, but "will exceed capacity" needs a stated limit (e.g. a PDB I/O limit
-    if one is set, or a figure from the storage team).
-PGA:
-  - PGA_AGGREGATE_TARGET is a target, PGA_AGGREGATE_LIMIT is the hard limit; compare peaks with the limit.
-PDB max size:
-  - Compare with MAX_PDB_STORAGE. If it is UNLIMITED, the forecast needs an explicit threshold (e.g. a team threshold).
-  - Used and allocated size mustn't be mixed in one trend.
-Reasoning errors:
-  - Forecast from a few days of data; single-point "growth rate"; date to the threshold given with false precision.
-  - CPU forecast compared with host CPUs.
-  - "Advices" (recommendations) that don't follow from the forecast shown.
- 
-======================================================================
-3. AUDIT ANALYSES
-======================================================================
-Correct interpretation:
-  - V$OPTION 'Unified Auditing' = TRUE means pure unified mode; FALSE means mixed mode (the 19c default),
-    in which unified audit policies still work. Enabled policies: AUDIT_UNIFIED_ENABLED_POLICIES.
-  - The unified audit trail is stored in AUDSYS.AUD$UNIFIED (interval-partitioned, monthly by default,
-    in SYSAUX unless moved with DBMS_AUDIT_MGMT.SET_AUDIT_TRAIL_LOCATION).
-  - Partition interval: DBMS_AUDIT_MGMT.ALTER_PARTITION_INTERVAL.
-  - Purging: DBMS_AUDIT_MGMT (SET_LAST_ARCHIVE_TIMESTAMP + CLEAN_AUDIT_TRAIL, or a purge job). Direct DML on
-    AUD$UNIFIED isn't supported.
-  - Trail volume is driven by policy design: auditing high-frequency actions (e.g. every LOGON from a
-    connection-churning app, SELECTs on hot tables) creates volume and overhead.
-  - Querying UNIFIED_AUDIT_TRAIL on a large trail is itself expensive.
-Reasoning errors:
-  - "Unified auditing not enabled" concluded from mixed mode alone.
-  - Recommending DELETE/TRUNCATE on the audit table instead of DBMS_AUDIT_MGMT.
-  - "Audit fragmentation" claimed without segment size vs retained data evidence.
-  - Reducing audit scope recommended without noting compliance requirements (flag as Question).
- 
-======================================================================
-4. LIBRARY CACHE USAGE (LITERAL SQLS, CURSOR SHARING, LOGONS)
-======================================================================
-Literal SQLs
-  - Literal variants are identified by a shared FORCE_MATCHING_SIGNATURE with different SQL_IDs.
-  - Impact is shown by hard parse rate, parse time share of DB time, shared pool churn, or mutex/latch waits.
-    A count of variants alone shows the pattern, not the impact.
-  - Fix: bind variables in the application; CURSOR_SHARING=FORCE as a mitigation.
-Cursor sharing
-  - CURSOR_SHARING: EXACT (default) or FORCE. SIMILAR is deprecated and shouldn't be recommended.
-  - FORCE replaces literals with binds: fewer hard parses, but with skewed data one plan may serve different
-    values (adaptive cursor sharing mitigates). It can be scoped to a session/service rather than the whole PDB.
-  - High version counts have specific reasons (V$SQL_SHARED_CURSOR); CURSOR_SHARING doesn't fix all of them.
-Frequent logon operations
-  - Evidence: logons per second over a period, and which user/program/machine generates them.
-  - Cost per logon includes process/session creation, logon triggers and LOGON auditing.
-  - Fix: connection pooling in the application (or DRCP); not a database parameter change.
-Reasoning errors:
-  - "Increase the shared pool" as the fix for literal SQL.
-  - CURSOR_SHARING=FORCE recommended without mentioning plan-stability risk.
-  - Logon rate judged without a time window.
- 
-======================================================================
-5. WAIT EVENT ANALYSIS
-======================================================================
-Correct interpretation:
-  - Wait events are symptoms; the finding should connect the event to its cause and quantify it (time or % of DB time).
-  - Export/Import (Data Pump): impact matters only if it overlaps the business workload; some Data Pump waits are
-    idle/coordination waits. Fix: scheduling, PARALLEL limits, off-peak windows.
-  - Frequent datafile resize: autoextend with a small NEXT increment causes many resize operations under growth.
-    Fix: larger AUTOEXTEND NEXT or pre-sizing.
-Reasoning errors:
-  - An idle or background event presented as user impact.
-  - A wait named as root cause when the data shows it's a consequence (e.g. I/O waits caused by a full scan).
- 
-======================================================================
-6. SQL PERFORMANCE
-======================================================================
-Per-SQL findings (one SQL_ID)
-  Correct interpretation:
-  - Judge with per-execution metrics: elapsed/exec, CPU/exec, buffer gets/exec, rows/exec, executions, and share of DB time.
-  - High total elapsed with low per-exec time = call frequency (application design), not a slow plan.
-  - High gets per row returned = inefficient access path.
-  - A plan change shows as a different PLAN_HASH_VALUE for the same SQL_ID with different per-exec metrics.
-  - Fix options: index (needs the predicate/access evidence), SQL Plan Baseline (no extra license on EE),
-    SQL Profile/SQL Tuning Advisor (Tuning Pack), statistics, application change.
-  Reasoning errors:
-  - "Add an index" without showing the predicate or why the current access is inefficient.
-  - Tuning advice for a statement whose total impact the document shows to be negligible, marked High.
-  - Plan regression claimed without two plans or per-exec comparison.
-Ad hoc queries
-  - Identify by module/program/user (e.g. desktop tools). Impact needs their share of resources in the period.
-Dynamic sampling
-  - OPTIMIZER_DYNAMIC_SAMPLING default is 2 (samples tables without statistics); level 11 = automatic dynamic statistics.
-  - Plan note "dynamic statistics used" usually means missing statistics (or level 11); the optimizer may also use
-    them automatically for some parallel statements.
-  - Overhead shows as recursive sampling SQL marked /* DS_SVC */.
-  - Fix: gather missing statistics rather than raise the sampling level.
- 
-======================================================================
-7. DATA ARCHITECTURE
-======================================================================
-Table column limit
-  - 19c maximum: 1000 columns per table. Rows with more than 255 columns are stored in several row pieces
-    (intra-block chaining), which costs extra CPU/I/O when trailing columns are read.
-Excessive partitioning / Partitioning recommendations
-  - Very many partitions increase dictionary size, parse/optimisation time and statistics-gathering cost
-    (incremental statistics reduce the latter). The finding needs partition counts and size distribution.
-  - A partitioning recommendation needs the access pattern (pruning on the key) or lifecycle benefit (dropping old
-    partitions), the index strategy (local vs global) and the Partitioning option license.
-LOB storage
-  - SecureFiles are the default for new LOBs since 12c (DB_SECUREFILE = PREFERRED); BasicFiles are legacy.
-  - ENABLE STORAGE IN ROW keeps small LOBs (up to about 4000 bytes) inline; NOCACHE (default) means direct
-    reads/writes for out-of-line LOB data.
-  - SecureFiles compression and deduplication need Advanced Compression; encryption needs Advanced Security.
-Invisible indexes
-  - Invisible indexes are still maintained by DML (cost) but aren't used by the optimizer unless
-    OPTIMIZER_USE_INVISIBLE_INDEXES = TRUE. They are useful as a reversible step before dropping an index.
-Reasoning errors:
-  - Partitioning recommended as a general performance fix without access-pattern evidence.
-  - LOB compression/deduplication recommended without noting the license.
- 
-======================================================================
-8. OBJECT-LEVEL ANALYSIS AND GENERAL RECOMMENDATIONS
-======================================================================
-Table defragmentation / Space Advisor (Segment Advisor)
-  - "Fragmentation" = much free space below the segment HWM. It costs full-scan time and space; it doesn't slow
-    index access to individual rows.
-  - Estimates from NUM_ROWS x AVG_ROW_LEN are approximate (PCTFREE, block overhead, compression).
-  - Reclaim: ALTER TABLE ... SHRINK SPACE (needs ASSM and ROW MOVEMENT) or ALTER TABLE ... MOVE ONLINE (12.2+, then
-    indexes stay usable). Benefit exists only if the space is needed or the table is full-scanned.
-Index defragmentation
-  - Rebuilds rarely give a lasting benefit; a claimed benefit needs evidence (size before/after, I/O of the SQL using it).
-  - COALESCE or SHRINK SPACE COMPACT are lighter alternatives.
-Statistics (gather statistics, stale table/index statistics, dictionary and fixed-object statistics)
-  - Stale = STALE_STATS = 'YES' (based on % of rows changed, STALE_PERCENT default 10%), not the age of LAST_ANALYZED.
-  - AUTO_SAMPLE_SIZE is the recommended ESTIMATE_PERCENT.
-  - The automatic statistics task also gathers stale dictionary statistics and missing fixed-object statistics;
-    fixed-object statistics should be refreshed manually after a significant workload change.
-  - Locked statistics can be intentional.
-AWR interval
-  - PDB-level snapshots need AWR_PDB_AUTOFLUSH_ENABLED = TRUE; interval/retention via
-    DBMS_WORKLOAD_REPOSITORY.MODIFY_SNAPSHOT_SETTINGS in the PDB. Defaults: 60 min, 8 days.
-  - A shorter interval gives finer analysis at the cost of more SYSAUX space. AWR needs the Diagnostics Pack.
-SQL Quarantine
-  - In 19c, SQL Quarantine is available only on Enterprise Edition on Engineered Systems (Exadata) and the Exadata
-    cloud services. Recommending it for a non-Exadata PDB is an Error; if the platform isn't stated, Question.
-  - It works with Resource Manager thresholds or manual quarantine (DBMS_SQLQ).
-Objects with parallel degree
-  - Tables/indexes with DEGREE > 1 (often left after a parallel index rebuild or CTAS) make the optimizer consider
-    parallel execution for every query on them. Usual fix: reset to NOPARALLEL and use hints/session settings where
-    parallelism is intended.
-Invalid objects
-  - Separate Oracle-maintained (ORACLE_MAINTAINED = 'Y') from application objects; recompile with UTL_RECOMP.
-  - Objects that become invalid repeatedly point to DDL/dependency practices, not to a one-off recompile.
-Missing index on foreign key
-  - An unindexed FK causes a TM lock on the child table and a child-table scan when the parent key is
-    deleted/updated (or merged). The impact exists only if the parent table has such DML; the finding should show it.
-Tables without index / tables without primary key
-  - No index is fine for small, lookup or staging tables; it is a problem for large tables accessed selectively.
-  - No primary key is a data-integrity and replication issue (logical replication tools need a key), not a
-    performance issue by itself.
-Duplicated indexes / too many indexes
-  - Duplicate = same columns in the same order. A prefix index (A(c1) when B(c1,c2) exists) is often redundant,
-    unless it is unique, supports a constraint, differs in type (bitmap, function-based, reverse key) or partitioning,
-    or is much smaller for scans.
-  - "Too many indexes" needs DML rate and index usage evidence; each index adds DML cost.
-Unused indexes / How to drop an index
-  - DBA_INDEX_USAGE (12.2+) tracks usage by sampling by default and is flushed periodically, so it can miss rarely
-    used indexes. The observation period must cover the full business cycle (month-end, quarter-end).
-  - Indexes that support PK/UK constraints or index FK columns mustn't be dropped based on usage statistics alone.
-  - Alternatives: ALTER INDEX ... MONITORING USAGE (V$OBJECT_USAGE / DBA_OBJECT_USAGE), plan usage in AWR
-    (DBA_HIST_SQL_PLAN, Diagnostics Pack).
-  - Safe procedure: save DDL (DBMS_METADATA.GET_DDL), make invisible, observe a full cycle, then drop.
-Reasoning errors:
-  - "Rebuild indexes / defragment tables" without a shown benefit.
-  - "Unused index, drop it" from a short observation window or for a constraint/FK-supporting index.
-  - Row chaining from CHAIN_CNT: it is populated only by ANALYZE, not by DBMS_STATS (0/NULL = not measured).
-  - "Statistics older than N days, therefore stale."
- 
-======================================================================
-9. LICENSE-SENSITIVE RECOMMENDATIONS (flag as Question if the document doesn't state licensing)
-======================================================================
-  - Diagnostics Pack: AWR, ASH, ADDM, DBA_HIST views.
-  - Tuning Pack: SQL Tuning Advisor, SQL Profiles, SQL Monitor.
-  - Partitioning option: any partitioning recommendation.
-  - Advanced Compression: table/index advanced compression, SecureFiles compression and deduplication.
-  - Advanced Security: TDE, data redaction, SecureFiles encryption.
-  - SQL Quarantine: Exadata / Exadata cloud only in 19c.
- 
+--------------------------------------------------------------------------------
+-- dbaas_coe_automation_pkg
+-- version 1.6 08.12.2026 - detect_temp_anomalies
+--------------------------------------------------------------------------------
+-- detect_temp_anomalies - one row per run in DBAAS_COE_AUTOMATION_TEMP_HISTORY
+--
+--   Peak temp of the last hour = greater of:
+--     - ASH 1-second peak: SUM(TEMP_SPACE_ALLOCATED) of active sessions per sample
+--       (temp spills last minutes; an hourly snapshot alone would miss them)
+--     - GV$TEMPSEG_USAGE now: covers idle sessions holding temp
+--       (GTT ON COMMIT PRESERVE ROWS, temporary LOBs), which ASH does not sample
+--   gv$ on purpose: the temp tablespace is shared by all RAC instances, so a
+--   per-instance v$ view would see only one node's share of the peak.
+--
+--   CRITICAL  peak > TEMP_CRITICAL_THRESHOLD % of temp capacity (ORA-01652 risk)
+--   ANOMALY   peak > TEMP_WARNING_THRESHOLD  % of temp capacity
+--   ANOMALY   peak > TEMP_BASELINE_FACTOR x same-hour median peak, previous days
+--
+--   Capacity = all temp files of the PDB, autoextend limit included. If the PDB
+--   has no local temp files (shared temp in CDB$ROOT), the capacity check is skipped.
+--   ORA-01652 itself is already reported by detect_ora_messages (alert log).
+--
+--   Independent of existing automations: reads v$/gv$/dba_ views and its own table,
+--   not DBAAS_COE_AUTOMATION_ASH_HISTORY. Shared: get_parameter, insert_anomalies,
+--   insert_critical, log_event.
+--------------------------------------------------------------------------------
+
+
+--==============================================================================
+-- 1. DDL
+--==============================================================================
+CREATE TABLE dbaas_coe_automation_temp_history (
+    capture_date      DATE          NOT NULL,
+    run_id            NUMBER        NOT NULL,
+    temp_capacity_mb  NUMBER,          -- temp files, autoextend limit included
+    temp_now_mb       NUMBER,          -- gv$tempseg_usage at capture (active + idle sessions)
+    peak_temp_mb      NUMBER,          -- greater of ASH 1-second peak and temp_now_mb
+    peak_time         DATE,            -- second of the ASH peak
+    top_sql_id        VARCHAR2(13),    -- largest temp consumer at the peak
+    top_sql_temp_mb   NUMBER
+);
+CREATE INDEX dbaas_coe_auto_temp_hist_i1 ON dbaas_coe_automation_temp_history (capture_date);
+
+-- Definer-rights PL/SQL ignores roles: direct grants (as SYS, in the PDB), unless
+-- the owner already has SELECT ANY DICTIONARY:
+-- GRANT SELECT ON sys.gv_$active_session_history TO <pkg_owner>;
+-- GRANT SELECT ON sys.gv_$tempseg_usage          TO <pkg_owner>;
+-- GRANT SELECT ON sys.dba_temp_files             TO <pkg_owner>;
+
+
+--==============================================================================
+-- 2. Package spec - add
+--==============================================================================
+/*
+    PROCEDURE detect_temp_anomalies ( p_run_id IN NUMBER );
+*/
+
+
+--==============================================================================
+-- 3. GET_PARAMETER - add to the CASE in the NO_DATA_FOUND handler
+--    (BASELINE_DAYS / BASELINE_MIN_SAMPLES already added in 1.5)
+--==============================================================================
+/*
+                WHEN 'TEMP_WARNING_THRESHOLD'       THEN RETURN '75';   -- peak, % of temp capacity
+                WHEN 'TEMP_CRITICAL_THRESHOLD'      THEN RETURN '90';   -- peak, % of temp capacity
+                WHEN 'TEMP_BASELINE_FACTOR'         THEN RETURN '3';    -- peak vs same-hour baseline
+                WHEN 'TEMP_MIN_MB'                  THEN RETURN '1024'; -- ignore baseline jumps below this peak
+*/
+
+
+--==============================================================================
+-- 4. run_automation_check - add after the other new calls
+--==============================================================================
+/*
+    detect_temp_anomalies(v_run_id);
+*/
+
+
+--==============================================================================
+-- 5. run_maintenance_operations - add to the purge block
+--==============================================================================
+/*
+    DELETE FROM dbaas_coe_automation_temp_history WHERE capture_date < sysdate - v_keep_days;
+*/
+
+
+--==============================================================================
+-- 6. Package body - paste before END dbaas_coe_automation_pkg;
+--==============================================================================
+--#####################################################################################
+    PROCEDURE detect_temp_anomalies (
+        p_run_id IN NUMBER
+    ) IS
+        v_err_code              NUMBER;
+        v_err_msg               VARCHAR2(900);
+        v_log_message           VARCHAR2(900);
+
+        -- Thresholds are read in the body, not here: an exception raised in the
+        -- declaration section is not caught by this procedure's handler and
+        -- aborts run_automation_check.
+        v_temp_warning          NUMBER;
+        v_temp_critical         NUMBER;
+        v_temp_factor           NUMBER;
+        v_temp_min_mb           NUMBER;
+        v_baseline_days         NUMBER;
+        v_baseline_min_samples  NUMBER;
+
+        v_ash_peak_mb           NUMBER;
+        v_base_samples          NUMBER;
+        v_base_peak_mb          NUMBER;
+        v_pct                   NUMBER;
+        v_context               VARCHAR2(1000);
+        r                       dbaas_coe_automation_temp_history%ROWTYPE;
+    BEGIN
+        v_log_message          := 'Reading temp anomaly parameters';
+        v_temp_warning         := TO_NUMBER(get_parameter('TEMP_WARNING_THRESHOLD'));
+        v_temp_critical        := TO_NUMBER(get_parameter('TEMP_CRITICAL_THRESHOLD'));
+        v_temp_factor          := TO_NUMBER(get_parameter('TEMP_BASELINE_FACTOR'));
+        v_temp_min_mb          := TO_NUMBER(get_parameter('TEMP_MIN_MB'));
+        v_baseline_days        := TO_NUMBER(get_parameter('BASELINE_DAYS'));
+        v_baseline_min_samples := TO_NUMBER(get_parameter('BASELINE_MIN_SAMPLES'));
+
+        r.capture_date := SYSDATE;
+        r.run_id       := p_run_id;
+
+        ------------------------------------------------------------------------
+        -- 1. Capacity: temp files of this PDB, autoextend limit included
+        ------------------------------------------------------------------------
+        v_log_message := 'Reading temp capacity from dba_temp_files';
+        SELECT ROUND(SUM(CASE WHEN autoextensible = 'YES'
+                              THEN GREATEST(maxbytes, bytes)
+                              ELSE bytes
+                         END) / 1048576)
+        INTO   r.temp_capacity_mb
+        FROM   dba_temp_files;
+
+        ------------------------------------------------------------------------
+        -- 2. Usage now: all sessions (active and idle), all instances
+        ------------------------------------------------------------------------
+        v_log_message := 'Reading current temp usage from gv$tempseg_usage';
+        SELECT ROUND(NVL(SUM(u.blocks * t.block_size), 0) / 1048576)
+        INTO   r.temp_now_mb
+        FROM   gv$tempseg_usage u
+        JOIN   dba_tablespaces  t ON t.tablespace_name = u.tablespace;
+
+        ------------------------------------------------------------------------
+        -- 3. Peak in the last hour: active sessions, 1-second ASH samples,
+        --    summed across instances per second
+        ------------------------------------------------------------------------
+        v_log_message := 'Reading temp peak from gv$active_session_history';
+        WITH per_sample AS (
+            SELECT inst_id,
+                   sample_id,
+                   CAST(MAX(sample_time) AS DATE) AS sample_sec,
+                   SUM(temp_space_allocated)      AS temp_bytes
+            FROM   gv$active_session_history
+            WHERE  sample_time >= CAST(r.capture_date - 1/24 AS TIMESTAMP)
+            AND    temp_space_allocated > 0
+            GROUP BY inst_id, sample_id
+        ),
+        per_second AS (
+            SELECT sample_sec, SUM(temp_bytes) AS temp_bytes
+            FROM   per_sample
+            GROUP BY sample_sec
+        )
+        SELECT ROUND(MAX(temp_bytes) / 1048576),
+               MAX(sample_sec) KEEP (DENSE_RANK LAST ORDER BY temp_bytes)
+        INTO   v_ash_peak_mb, r.peak_time
+        FROM   per_second;
+
+        -- largest consumer at that second (PX slaves carry the QC's sql_id)
+        IF r.peak_time IS NOT NULL THEN
+            v_log_message := 'Reading top temp consumer at peak';
+            SELECT sql_id, ROUND(SUM(temp_space_allocated) / 1048576)
+            INTO   r.top_sql_id, r.top_sql_temp_mb
+            FROM   gv$active_session_history
+            WHERE  sample_time >= CAST(r.capture_date - 1/24 AS TIMESTAMP)
+            AND    CAST(sample_time AS DATE) = r.peak_time
+            AND    temp_space_allocated > 0
+            GROUP BY sql_id
+            ORDER BY 2 DESC
+            FETCH FIRST 1 ROW ONLY;
+        END IF;
+
+        r.peak_temp_mb := GREATEST(NVL(v_ash_peak_mb, 0), r.temp_now_mb);
+
+        ------------------------------------------------------------------------
+        -- 4. Baseline: same hour of day, previous days. Median, so past
+        --    incidents do not inflate the reference.
+        ------------------------------------------------------------------------
+        v_log_message := 'Reading temp baseline';
+        SELECT COUNT(*), ROUND(MEDIAN(peak_temp_mb))
+        INTO   v_base_samples, v_base_peak_mb
+        FROM   dbaas_coe_automation_temp_history
+        WHERE  capture_date >= TRUNC(SYSDATE) - v_baseline_days
+        AND    capture_date <  TRUNC(SYSDATE)
+        AND    TO_CHAR(capture_date, 'HH24') = TO_CHAR(SYSDATE, 'HH24');
+
+        v_log_message := 'Saving temp history';
+        INSERT INTO dbaas_coe_automation_temp_history VALUES r;
+        COMMIT;
+
+        v_context := ' | peak ' || r.peak_temp_mb || ' MB'
+                  || CASE WHEN r.peak_time IS NOT NULL
+                          THEN ' at ' || TO_CHAR(r.peak_time, 'HH24:MI:SS')
+                     END
+                  || ', now ' || r.temp_now_mb || ' MB'
+                  || ', capacity ' || NVL(TO_CHAR(r.temp_capacity_mb), '-') || ' MB'
+                  || CASE WHEN r.top_sql_id IS NOT NULL
+                          THEN ', top sql_id ' || r.top_sql_id || ' (' || r.top_sql_temp_mb || ' MB)'
+                     END;
+
+        ------------------------------------------------------------------------
+        -- 5. Peak vs capacity
+        ------------------------------------------------------------------------
+        v_log_message := 'Checking temp vs capacity';
+        IF r.temp_capacity_mb > 0 THEN
+            v_pct := ROUND(r.peak_temp_mb * 100 / r.temp_capacity_mb);
+            IF v_pct > v_temp_critical THEN
+                insert_critical(
+                    p_capture_date        => r.capture_date,
+                    p_section_name        => 'TEMP CRITICAL',
+                    p_critical_identifier => 'Temp usage',
+                    p_description         => 'Temp peak at ' || v_pct
+                                             || '% of capacity - ORA-01652 risk' || v_context,
+                    p_number_of_critical  => v_pct,
+                    p_run_id              => p_run_id
+                );
+            ELSIF v_pct > v_temp_warning THEN
+                insert_anomalies(
+                    p_capture_date        => r.capture_date,
+                    p_section_name        => 'TEMP ANOMALY',
+                    p_anomaly_identifier  => 'Temp usage',
+                    p_description         => 'Temp peak at ' || v_pct || '% of capacity' || v_context,
+                    p_number_of_anomalies => v_pct,
+                    p_run_id              => p_run_id
+                );
+            END IF;
+        END IF;
+
+        ------------------------------------------------------------------------
+        -- 6. Peak vs same-hour baseline
+        ------------------------------------------------------------------------
+        v_log_message := 'Checking temp vs baseline';
+        IF  v_base_samples >= v_baseline_min_samples
+        AND r.peak_temp_mb >= v_temp_min_mb
+        AND r.peak_temp_mb >  NVL(v_base_peak_mb, 0) * v_temp_factor
+        THEN
+            insert_anomalies(
+                p_capture_date        => r.capture_date,
+                p_section_name        => 'TEMP ANOMALY',
+                p_anomaly_identifier  => 'Temp vs baseline',
+                p_description         => 'Temp peak ' || r.peak_temp_mb || ' MB vs baseline '
+                                         || NVL(TO_CHAR(v_base_peak_mb), '-') || ' MB'
+                                         || ' (median of ' || v_base_samples || ' runs at '
+                                         || TO_CHAR(r.capture_date, 'HH24') || 'h, last '
+                                         || v_baseline_days || 'd)'
+                                         || v_context,
+                p_number_of_anomalies => r.peak_temp_mb,
+                p_run_id              => p_run_id
+            );
+        END IF;
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            v_err_code := sqlcode;
+            v_err_msg  := substr(sqlerrm, 1, 900);
+            log_event(
+                p_section_name => 'DETECT_TEMP_ANOMALIES',
+                p_status       => 'FAILED',
+                p_log_message  => v_log_message,
+                p_error_code   => v_err_code,
+                p_err_msg      => v_err_msg,
+                p_run_id       => p_run_id
+            );
+    END detect_temp_anomalies;
+--#####################################################################################
