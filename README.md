@@ -1,277 +1,182 @@
---------------------------------------------------------------------------------
--- dbaas_coe_automation_pkg
--- version 1.6 08.12.2026 - detect_temp_anomalies
---------------------------------------------------------------------------------
--- detect_temp_anomalies - one row per run in DBAAS_COE_AUTOMATION_TEMP_HISTORY
---
---   Peak temp of the last hour = greater of:
---     - ASH 1-second peak: SUM(TEMP_SPACE_ALLOCATED) of active sessions per sample
---       (temp spills last minutes; an hourly snapshot alone would miss them)
---     - GV$TEMPSEG_USAGE now: covers idle sessions holding temp
---       (GTT ON COMMIT PRESERVE ROWS, temporary LOBs), which ASH does not sample
---   gv$ on purpose: the temp tablespace is shared by all RAC instances, so a
---   per-instance v$ view would see only one node's share of the peak.
---
---   CRITICAL  peak > TEMP_CRITICAL_THRESHOLD % of temp capacity (ORA-01652 risk)
---   ANOMALY   peak > TEMP_WARNING_THRESHOLD  % of temp capacity
---   ANOMALY   peak > TEMP_BASELINE_FACTOR x same-hour median peak, previous days
---
---   Capacity = all temp files of the PDB, autoextend limit included. If the PDB
---   has no local temp files (shared temp in CDB$ROOT), the capacity check is skipped.
---   ORA-01652 itself is already reported by detect_ora_messages (alert log).
---
---   Independent of existing automations: reads v$/gv$/dba_ views and its own table,
---   not DBAAS_COE_AUTOMATION_ASH_HISTORY. Shared: get_parameter, insert_anomalies,
---   insert_critical, log_event.
---------------------------------------------------------------------------------
-
-
---==============================================================================
--- 1. DDL
---==============================================================================
-CREATE TABLE dbaas_coe_automation_temp_history (
-    capture_date      DATE          NOT NULL,
-    run_id            NUMBER        NOT NULL,
-    temp_capacity_mb  NUMBER,          -- temp files, autoextend limit included
-    temp_now_mb       NUMBER,          -- gv$tempseg_usage at capture (active + idle sessions)
-    peak_temp_mb      NUMBER,          -- greater of ASH 1-second peak and temp_now_mb
-    peak_time         DATE,            -- second of the ASH peak
-    top_sql_id        VARCHAR2(13),    -- largest temp consumer at the peak
-    top_sql_temp_mb   NUMBER
-);
-CREATE INDEX dbaas_coe_auto_temp_hist_i1 ON dbaas_coe_automation_temp_history (capture_date);
-
--- Definer-rights PL/SQL ignores roles: direct grants (as SYS, in the PDB), unless
--- the owner already has SELECT ANY DICTIONARY:
--- GRANT SELECT ON sys.gv_$active_session_history TO <pkg_owner>;
--- GRANT SELECT ON sys.gv_$tempseg_usage          TO <pkg_owner>;
--- GRANT SELECT ON sys.dba_temp_files             TO <pkg_owner>;
-
-
---==============================================================================
--- 2. Package spec - add
---==============================================================================
-/*
-    PROCEDURE detect_temp_anomalies ( p_run_id IN NUMBER );
-*/
-
-
---==============================================================================
--- 3. GET_PARAMETER - add to the CASE in the NO_DATA_FOUND handler
---    (BASELINE_DAYS / BASELINE_MIN_SAMPLES already added in 1.5)
---==============================================================================
-/*
-                WHEN 'TEMP_WARNING_THRESHOLD'       THEN RETURN '75';   -- peak, % of temp capacity
-                WHEN 'TEMP_CRITICAL_THRESHOLD'      THEN RETURN '90';   -- peak, % of temp capacity
-                WHEN 'TEMP_BASELINE_FACTOR'         THEN RETURN '3';    -- peak vs same-hour baseline
-                WHEN 'TEMP_MIN_MB'                  THEN RETURN '1024'; -- ignore baseline jumps below this peak
-*/
-
-
---==============================================================================
--- 4. run_automation_check - add after the other new calls
---==============================================================================
-/*
-    detect_temp_anomalies(v_run_id);
-*/
-
-
---==============================================================================
--- 5. run_maintenance_operations - add to the purge block
---==============================================================================
-/*
-    DELETE FROM dbaas_coe_automation_temp_history WHERE capture_date < sysdate - v_keep_days;
-*/
-
-
---==============================================================================
--- 6. Package body - paste before END dbaas_coe_automation_pkg;
---==============================================================================
---#####################################################################################
-    PROCEDURE detect_temp_anomalies (
-        p_run_id IN NUMBER
-    ) IS
-        v_err_code              NUMBER;
-        v_err_msg               VARCHAR2(900);
-        v_log_message           VARCHAR2(900);
-
-        -- Thresholds are read in the body, not here: an exception raised in the
-        -- declaration section is not caught by this procedure's handler and
-        -- aborts run_automation_check.
-        v_temp_warning          NUMBER;
-        v_temp_critical         NUMBER;
-        v_temp_factor           NUMBER;
-        v_temp_min_mb           NUMBER;
-        v_baseline_days         NUMBER;
-        v_baseline_min_samples  NUMBER;
-
-        v_ash_peak_mb           NUMBER;
-        v_base_samples          NUMBER;
-        v_base_peak_mb          NUMBER;
-        v_pct                   NUMBER;
-        v_context               VARCHAR2(1000);
-        r                       dbaas_coe_automation_temp_history%ROWTYPE;
-    BEGIN
-        v_log_message          := 'Reading temp anomaly parameters';
-        v_temp_warning         := TO_NUMBER(get_parameter('TEMP_WARNING_THRESHOLD'));
-        v_temp_critical        := TO_NUMBER(get_parameter('TEMP_CRITICAL_THRESHOLD'));
-        v_temp_factor          := TO_NUMBER(get_parameter('TEMP_BASELINE_FACTOR'));
-        v_temp_min_mb          := TO_NUMBER(get_parameter('TEMP_MIN_MB'));
-        v_baseline_days        := TO_NUMBER(get_parameter('BASELINE_DAYS'));
-        v_baseline_min_samples := TO_NUMBER(get_parameter('BASELINE_MIN_SAMPLES'));
-
-        r.capture_date := SYSDATE;
-        r.run_id       := p_run_id;
-
-        ------------------------------------------------------------------------
-        -- 1. Capacity: temp files of this PDB, autoextend limit included
-        ------------------------------------------------------------------------
-        v_log_message := 'Reading temp capacity from dba_temp_files';
-        SELECT ROUND(SUM(CASE WHEN autoextensible = 'YES'
-                              THEN GREATEST(maxbytes, bytes)
-                              ELSE bytes
-                         END) / 1048576)
-        INTO   r.temp_capacity_mb
-        FROM   dba_temp_files;
-
-        ------------------------------------------------------------------------
-        -- 2. Usage now: all sessions (active and idle), all instances
-        ------------------------------------------------------------------------
-        v_log_message := 'Reading current temp usage from gv$tempseg_usage';
-        SELECT ROUND(NVL(SUM(u.blocks * t.block_size), 0) / 1048576)
-        INTO   r.temp_now_mb
-        FROM   gv$tempseg_usage u
-        JOIN   dba_tablespaces  t ON t.tablespace_name = u.tablespace;
-
-        ------------------------------------------------------------------------
-        -- 3. Peak in the last hour: active sessions, 1-second ASH samples,
-        --    summed across instances per second
-        ------------------------------------------------------------------------
-        v_log_message := 'Reading temp peak from gv$active_session_history';
-        WITH per_sample AS (
-            SELECT inst_id,
-                   sample_id,
-                   CAST(MAX(sample_time) AS DATE) AS sample_sec,
-                   SUM(temp_space_allocated)      AS temp_bytes
-            FROM   gv$active_session_history
-            WHERE  sample_time >= CAST(r.capture_date - 1/24 AS TIMESTAMP)
-            AND    temp_space_allocated > 0
-            GROUP BY inst_id, sample_id
-        ),
-        per_second AS (
-            SELECT sample_sec, SUM(temp_bytes) AS temp_bytes
-            FROM   per_sample
-            GROUP BY sample_sec
-        )
-        SELECT ROUND(MAX(temp_bytes) / 1048576),
-               MAX(sample_sec) KEEP (DENSE_RANK LAST ORDER BY temp_bytes)
-        INTO   v_ash_peak_mb, r.peak_time
-        FROM   per_second;
-
-        -- largest consumer at that second (PX slaves carry the QC's sql_id)
-        IF r.peak_time IS NOT NULL THEN
-            v_log_message := 'Reading top temp consumer at peak';
-            SELECT sql_id, ROUND(SUM(temp_space_allocated) / 1048576)
-            INTO   r.top_sql_id, r.top_sql_temp_mb
-            FROM   gv$active_session_history
-            WHERE  sample_time >= CAST(r.capture_date - 1/24 AS TIMESTAMP)
-            AND    CAST(sample_time AS DATE) = r.peak_time
-            AND    temp_space_allocated > 0
-            GROUP BY sql_id
-            ORDER BY 2 DESC
-            FETCH FIRST 1 ROW ONLY;
-        END IF;
-
-        r.peak_temp_mb := GREATEST(NVL(v_ash_peak_mb, 0), r.temp_now_mb);
-
-        ------------------------------------------------------------------------
-        -- 4. Baseline: same hour of day, previous days. Median, so past
-        --    incidents do not inflate the reference.
-        ------------------------------------------------------------------------
-        v_log_message := 'Reading temp baseline';
-        SELECT COUNT(*), ROUND(MEDIAN(peak_temp_mb))
-        INTO   v_base_samples, v_base_peak_mb
-        FROM   dbaas_coe_automation_temp_history
-        WHERE  capture_date >= TRUNC(SYSDATE) - v_baseline_days
-        AND    capture_date <  TRUNC(SYSDATE)
-        AND    TO_CHAR(capture_date, 'HH24') = TO_CHAR(SYSDATE, 'HH24');
-
-        v_log_message := 'Saving temp history';
-        INSERT INTO dbaas_coe_automation_temp_history VALUES r;
-        COMMIT;
-
-        v_context := ' | peak ' || r.peak_temp_mb || ' MB'
-                  || CASE WHEN r.peak_time IS NOT NULL
-                          THEN ' at ' || TO_CHAR(r.peak_time, 'HH24:MI:SS')
-                     END
-                  || ', now ' || r.temp_now_mb || ' MB'
-                  || ', capacity ' || NVL(TO_CHAR(r.temp_capacity_mb), '-') || ' MB'
-                  || CASE WHEN r.top_sql_id IS NOT NULL
-                          THEN ', top sql_id ' || r.top_sql_id || ' (' || r.top_sql_temp_mb || ' MB)'
-                     END;
-
-        ------------------------------------------------------------------------
-        -- 5. Peak vs capacity
-        ------------------------------------------------------------------------
-        v_log_message := 'Checking temp vs capacity';
-        IF r.temp_capacity_mb > 0 THEN
-            v_pct := ROUND(r.peak_temp_mb * 100 / r.temp_capacity_mb);
-            IF v_pct > v_temp_critical THEN
-                insert_critical(
-                    p_capture_date        => r.capture_date,
-                    p_section_name        => 'TEMP CRITICAL',
-                    p_critical_identifier => 'Temp usage',
-                    p_description         => 'Temp peak at ' || v_pct
-                                             || '% of capacity - ORA-01652 risk' || v_context,
-                    p_number_of_critical  => v_pct,
-                    p_run_id              => p_run_id
-                );
-            ELSIF v_pct > v_temp_warning THEN
-                insert_anomalies(
-                    p_capture_date        => r.capture_date,
-                    p_section_name        => 'TEMP ANOMALY',
-                    p_anomaly_identifier  => 'Temp usage',
-                    p_description         => 'Temp peak at ' || v_pct || '% of capacity' || v_context,
-                    p_number_of_anomalies => v_pct,
-                    p_run_id              => p_run_id
-                );
-            END IF;
-        END IF;
-
-        ------------------------------------------------------------------------
-        -- 6. Peak vs same-hour baseline
-        ------------------------------------------------------------------------
-        v_log_message := 'Checking temp vs baseline';
-        IF  v_base_samples >= v_baseline_min_samples
-        AND r.peak_temp_mb >= v_temp_min_mb
-        AND r.peak_temp_mb >  NVL(v_base_peak_mb, 0) * v_temp_factor
-        THEN
-            insert_anomalies(
-                p_capture_date        => r.capture_date,
-                p_section_name        => 'TEMP ANOMALY',
-                p_anomaly_identifier  => 'Temp vs baseline',
-                p_description         => 'Temp peak ' || r.peak_temp_mb || ' MB vs baseline '
-                                         || NVL(TO_CHAR(v_base_peak_mb), '-') || ' MB'
-                                         || ' (median of ' || v_base_samples || ' runs at '
-                                         || TO_CHAR(r.capture_date, 'HH24') || 'h, last '
-                                         || v_baseline_days || 'd)'
-                                         || v_context,
-                p_number_of_anomalies => r.peak_temp_mb,
-                p_run_id              => p_run_id
-            );
-        END IF;
-
-    EXCEPTION
-        WHEN OTHERS THEN
-            v_err_code := sqlcode;
-            v_err_msg  := substr(sqlerrm, 1, 900);
-            log_event(
-                p_section_name => 'DETECT_TEMP_ANOMALIES',
-                p_status       => 'FAILED',
-                p_log_message  => v_log_message,
-                p_error_code   => v_err_code,
-                p_err_msg      => v_err_msg,
-                p_run_id       => p_run_id
-            );
-    END detect_temp_anomalies;
---#####################################################################################
+DOCX INSPECTION RECIPE - knowledge file for HC Report Reviewer
+Python (standard library only) to build the formatting inventory of a .docx. Run it in code interpreter
+as the starting point, then analyse its output.
+Resolves run formatting through: run -> character style -> paragraph style -> document defaults -> theme fonts.
+Resolves paragraph spacing/alignment through: paragraph -> paragraph style chain -> document defaults.
+Reads page size and margins for every section. Table-style formatting is not resolved (report it as "table style").
+Units in the output: font size in pt; space before/after in pt; line spacing as "1.08x" (multiple) or
+"exact 14.0pt" / "atLeast 14.0pt"; page size and margins in cm.
+ 
+import zipfile, re, collections
+import xml.etree.ElementTree as ET
+W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+C = '{http://schemas.openxmlformats.org/drawingml/2006/chart}'
+ON = lambda v: v in ('1', 'true', 'on')
+ 
+def rpr_props(rpr):
+    p = {}
+    if rpr is None: return p
+    f = rpr.find(W+'rFonts')
+    if f is not None:
+        if f.get(W+'ascii'): p['font'] = f.get(W+'ascii')
+        elif f.get(W+'asciiTheme'): p['font'] = '@' + f.get(W+'asciiTheme')
+    s = rpr.find(W+'sz')
+    if s is not None: p['size'] = int(s.get(W+'val')) / 2
+    for tag, key in (('b', 'bold'), ('i', 'italic')):
+        e = rpr.find(W+tag)
+        if e is not None: p[key] = e.get(W+'val', 'true') not in ('0', 'false')
+    c = rpr.find(W+'color')
+    if c is not None: p['color'] = c.get(W+'val')
+    if rpr.find(W+'highlight') is not None: p['highlight'] = rpr.find(W+'highlight').get(W+'val')
+    return p
+ 
+def ppr_props(ppr):
+    p = {}
+    if ppr is None: return p
+    sp = ppr.find(W+'spacing')
+    if sp is not None:
+        for a, k in (('before', 'space_before'), ('after', 'space_after')):
+            if sp.get(W+a) is not None: p[k] = int(sp.get(W+a)) / 20
+            if ON(sp.get(W+a+'Autospacing', '0')): p[k] = 'auto'
+        ln = sp.get(W+'line')
+        if ln is not None:
+            rule = sp.get(W+'lineRule', 'auto')
+            p['line'] = f'{int(ln)/240:.2f}x' if rule == 'auto' else f'{rule} {int(ln)/20}pt'
+    jc = ppr.find(W+'jc')
+    if jc is not None:
+        v = jc.get(W+'val')
+        p['align'] = {'both': 'justified', 'start': 'left', 'end': 'right', 'distribute': 'justified'}.get(v, v)
+    return p
+ 
+def inspect_docx(path):
+    z = zipfile.ZipFile(path)
+    names = z.namelist()
+    styles = ET.fromstring(z.read('word/styles.xml'))
+    theme = {}
+    th = [n for n in names if n.startswith('word/theme/')]
+    if th:
+        t = ET.fromstring(z.read(th[0]))
+        for kind in ('major', 'minor'):
+            e = t.find('.//' + A + kind + 'Font/' + A + 'latin')
+            if e is not None: theme[kind] = e.get('typeface')
+    defaults = rpr_props(styles.find(W+'docDefaults/' + W+'rPrDefault/' + W+'rPr'))
+    defaults_p = ppr_props(styles.find(W+'docDefaults/' + W+'pPrDefault/' + W+'pPr'))
+    defaults_p = {**dict(space_before=0.0, space_after=0.0, line='1.00x', align='left'), **defaults_p}
+    sty, default_pstyle = {}, 'Normal'
+    for s in styles.findall(W+'style'):
+        sid = s.get(W+'styleId')
+        if s.get(W+'type') == 'paragraph' and ON(s.get(W+'default', '0')): default_pstyle = sid  # may be localized
+        nm = s.find(W+'name'); bo = s.find(W+'basedOn'); ol = s.find(W+'pPr/' + W+'outlineLvl')
+        sty[sid] = dict(name=nm.get(W+'val') if nm is not None else sid,
+                        based=bo.get(W+'val') if bo is not None else None,
+                        rpr=rpr_props(s.find(W+'rPr')), ppr=ppr_props(s.find(W+'pPr')),
+                        outline=int(ol.get(W+'val')) if ol is not None else None)
+    def chain(sid, key='rpr'):
+        out, seen = {}, set()
+        while sid and sid in sty and sid not in seen:
+            seen.add(sid)
+            for k, v in sty[sid][key].items(): out.setdefault(k, v)
+            sid = sty[sid]['based']
+        return out
+    def resolve(*layers):
+        out = {}
+        for layer in layers:
+            for k, v in layer.items(): out.setdefault(k, v)
+        f = out.get('font', '')
+        if isinstance(f, str) and f.startswith('@'): out['font'] = theme.get('major' if 'major' in f else 'minor', f)
+        return out
+    doc = ET.fromstring(z.read('word/document.xml'))
+    body = doc.find(W+'body')
+    paras, tables = [], []
+    def para(p, where):
+        ps = p.find(W+'pPr/' + W+'pStyle')
+        sid = ps.get(W+'val') if ps is not None else default_pstyle
+        pchain = chain(sid)
+        pdirect = ppr_props(p.find(W+'pPr'))
+        layout = resolve(pdirect, chain(sid, 'ppr'), defaults_p)
+        runs = []
+        for r in p.iter(W+'r'):
+            txt = ''.join(t.text or '' for t in r.findall(W+'t'))
+            if not txt.strip(): continue
+            rpr = r.find(W+'rPr')
+            rs = rpr.find(W+'rStyle') if rpr is not None else None
+            direct = rpr_props(rpr)
+            eff = resolve(direct, chain(rs.get(W+'val')) if rs is not None else {}, pchain, defaults)
+            runs.append(dict(text=txt, direct=bool({'font', 'size', 'bold', 'color'} & set(direct)), **eff))
+        text = ''.join((e.text or '') if e.tag == W+'t' else '\t' if e.tag == W+'tab' else '\n'
+                       for e in p.iter() if e.tag in (W+'t', W+'tab', W+'br'))
+        instr = ' '.join((i.text or '') for i in p.iter(W+'instrText'))
+        instr += ' '.join(f.get(W+'instr', '') for f in p.iter(W+'fldSimple'))
+        paras.append(dict(i=len(paras), where=where, style=sty.get(sid, {}).get('name', sid),
+                          outline=sty.get(sid, {}).get('outline'), text=text, runs=runs, fields=instr.strip(),
+                          layout=layout, layout_direct=sorted(pdirect),
+                          tracked=p.find('.//' + W+'ins') is not None or p.find('.//' + W+'del') is not None))
+    def walk(container, where):   # handles content controls (w:sdt), e.g. Word's TOC block
+        for el in container:
+            if el.tag == W+'p': para(el, where)
+            elif el.tag == W+'sdt':
+                sc = el.find(W+'sdtContent')
+                if sc is not None: walk(sc, where)
+            elif el.tag == W+'tbl':
+                tn = len(tables); ts = el.find(W+'tblPr/' + W+'tblStyle')
+                tables.append(dict(n=tn, style=ts.get(W+'val') if ts is not None else None,
+                                   rows=len(el.findall(W+'tr'))))
+                for ri, tr in enumerate(el.findall(W+'tr')):
+                    for ci, tc in enumerate(tr.findall(W+'tc')): walk(tc, f'table{tn} r{ri} c{ci}')
+    walk(body, 'body')
+    cm = lambda tw: round(int(tw) / 1440 * 2.54, 2)
+    sections = []
+    for sp in doc.iter(W+'sectPr'):   # one per section; the last one is the body-level sectPr
+        sz, mar = sp.find(W+'pgSz'), sp.find(W+'pgMar')
+        s = {}
+        if sz is not None:
+            w, h = int(sz.get(W+'w')), int(sz.get(W+'h'))
+            s['page_cm'] = (cm(w), cm(h))
+            s['orientation'] = sz.get(W+'orient') or ('landscape' if w > h else 'portrait')
+            dims = tuple(sorted((w, h)))
+            s['page'] = ('A4' if all(abs(a - b) <= 30 for a, b in zip(dims, (11906, 16838))) else
+                         'Letter' if all(abs(a - b) <= 30 for a, b in zip(dims, (12240, 15840))) else 'other')
+        if mar is not None:
+            s['margins_cm'] = {k: cm(mar.get(W+k)) for k in ('top', 'bottom', 'left', 'right', 'header', 'footer', 'gutter')
+                               if mar.get(W+k) is not None}
+        sections.append(s)
+    charts = {}
+    for n in sorted(x for x in names if re.match(r'word/charts/chart\d+\.xml$', x)):
+        cx = ET.fromstring(z.read(n)); series = []
+        for ser in cx.iter(C+'ser'):
+            nm = ''.join(v.text or '' for v in ser.findall('.//' + C+'tx//' + C+'v'))
+            cats = [v.text for v in ser.findall('.//' + C+'cat//' + C+'pt/' + C+'v')]
+            vals = [v.text for v in ser.findall('.//' + C+'val//' + C+'pt/' + C+'v')]
+            series.append(dict(name=nm, categories=cats, values=vals))
+        charts[n] = series
+    meta = dict(comments='word/comments.xml' in names, sections=sections,
+                images=[n for n in names if n.startswith('word/media/')],
+                headers_footers=[n for n in names if re.match(r'word/(header|footer)\d*\.xml$', n)])
+    return paras, tables, charts, meta
+ 
+# Typical use:
+# paras, tables, charts, meta = inspect_docx(PATH)
+# headings = [p for p in paras if p['outline'] is not None or p['style'].lower().startswith('heading')]
+# toc      = [p for p in paras if p['style'].lower().startswith('toc')]     # cached TOC entries
+# toc_text = [re.sub(r'\t?\d+$', '', p['text']).strip() for p in toc]       # strip page numbers
+# captions = [p for p in paras if p['style'].lower() == 'caption' or ' SEQ ' in ' ' + p['fields']]
+# fake headings: style 'Normal' with all runs bold and size >= 12 and short text
+# font audit: collections.Counter((p['style'], r['font'], r['size']) for p in paras for r in p['runs'])
+#             -> the dominant (font, size) per style is the de-facto norm; list runs that deviate from it
+#                and from the Report Style Spec, with paragraph index and text.
+# layout audit: collections.Counter((p['style'], p['layout'].get('space_before'), p['layout'].get('space_after'),
+#               p['layout'].get('line'), p['layout'].get('align')) for p in paras if p['text'].strip())
+#             -> compare with the spec's spacing/alignment per style; p['layout_direct'] lists properties set
+#                directly on the paragraph (direct formatting overriding the style).
+#             Empty paragraphs used as spacers (text == '') are a separate finding if the spec forbids them.
+# page setup: meta['sections'] -> page size, orientation and margins (cm) per section; compare with the spec.
+#             Word "Normal" margins preset = 2.54 cm on all four sides.
+# leftovers: paras with tracked=True, runs with 'highlight', meta['comments'], regex r'<[^>]+>|\bXXX\b|\bTBD\b'
+# draft markers (always an issue): headings, TOC entries and paragraphs whose text matches
+#   re.compile(r'^\s*[TD](\s+[-\u2013\u2014]\s*|\s*[-\u2013\u2014]\s+)')
+#   matches "T - x", "T -x", "T- x", "D - x", en/em dash variants; doesn't match "T-SQL".
+#   Report count per marker (T / D) and every paragraph index + text.
+# Built-in style names in styles.xml are English and lowercase ("heading 1", "toc 1", "caption") even when the
+# style IDs are localized; compare names case-insensitively.
+ 
