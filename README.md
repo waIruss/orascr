@@ -1,76 +1,123 @@
-FONT CHECK - knowledge file for HC Report Reviewer
-Runs on the output of inspect_docx() from "DOCX Inspection Recipe": paras, _, _, _ = inspect_docx(PATH)
-Finds text in the wrong font, size or caps at three levels, each judged on its own:
-  paragraph - a body paragraph mostly in a wrong font/size/caps (High). Never diluted by the rest of the section.
-  section   - share of a section's body text that deviates, tables excluded (High if >= 50% or >= 500 characters).
-  table     - deviations inside table cells, reported separately (table-style fonts aren't resolved, so these
-              need a second look; High only when a font outside the allowed list is used).
-Use the spec's allowed fonts and per-style font/size. Report EVERY High row as its own issue (level, section,
-paragraph range, share, fonts found, quote). Medium rows may be grouped. Never fold a High row into a summary.
-If this code isn't available, implement the same logic yourself.
- 
-import collections
- 
-def ranges(ix):
-    out, ix = [], sorted(ix)
-    for i in ix:
-        if out and i == out[-1][1] + 1: out[-1][1] = i
-        else: out.append([i, i])
-    return ', '.join(f'#{a}' if a == b else f'#{a}-#{b}' for a, b in out)
- 
-def font_report(paras, allowed_fonts, expected=None, para_share=0.8, para_min=60, sec_share=0.5, sec_chars=500):
-    """allowed_fonts: fonts the spec allows anywhere, e.g. {'ING Me', 'Aptos Display', 'Consolas'}.
-    expected: {style name: (font, size or None)} from the spec, e.g. {'Normal': ('ING Me', 12)}.
-    A run deviates if its font isn't allowed, differs from its style's expected font/size, or uses caps/small caps."""
-    allowed = {f.lower() for f in allowed_fonts}
-    expected = {k.lower(): v for k, v in (expected or {}).items()}
-    def check(p, r):
-        font, size = (r.get('font') or '?'), r.get('size')
-        caps = bool(r.get('caps') or r.get('smallcaps'))
-        exp = expected.get(p['style'].lower())
-        foreign = font.lower() not in allowed
-        bad = foreign or caps or (exp is not None and (font.lower() != exp[0].lower() or (exp[1] and size != exp[1])))
-        return bad, foreign, f"{font} {size}pt{' caps' if caps else ''}"
-    rows, sec = [], '(before first heading)'
-    acc = collections.OrderedDict()
-    for p in paras:
-        st = p['style'].lower()
-        if st.startswith('toc'): continue
-        if p['outline'] is not None or st.startswith('heading'): sec = f"#{p['i']} {p['text'].strip()[:60]}"
-        in_table = p['where'] != 'body'
-        key = (sec, 'table' if in_table else 'section')
-        b = acc.setdefault(key, dict(chars=0, bad=0, foreign=0, paras=set(), found=collections.Counter(), quote=''))
-        pchars = pbad = pforeign = 0; pfound = collections.Counter(); pquote = ''
-        for r in p['runs']:
-            n = len(r['text']); pchars += n
-            bad, foreign, label = check(p, r)
-            if bad:
-                pbad += n; pfound[label] += n
-                if foreign: pforeign += n
-                if len(pquote) < 40: pquote += r['text']
-        b['chars'] += pchars; b['bad'] += pbad; b['foreign'] += pforeign; b['found'].update(pfound)
-        if pbad:
-            b['paras'].add(p['i'])
-            if len(b['quote']) < 40: b['quote'] += pquote
-        if not in_table and pchars >= para_min and pbad / pchars >= para_share:
-            rows.append(dict(level='paragraph', section=sec, paragraphs=f"#{p['i']}", share=f'{pbad / pchars:.0%}',
-                             bad_chars=pbad, found=pfound.most_common(3), quote=pquote.strip()[:80], severity='High'))
-    for (s, kind), b in acc.items():
-        if not b['bad']: continue
-        share = b['bad'] / max(b['chars'], 1)
-        if kind == 'section':
-            sev = 'High' if share >= sec_share or b['bad'] >= sec_chars else 'Medium'
-        else:
-            sev = 'High' if b['foreign'] >= para_min else 'Medium'
-        rows.append(dict(level=kind, section=s, paragraphs=ranges(b['paras']), share=f'{share:.0%}', bad_chars=b['bad'],
-                         found=b['found'].most_common(3), quote=b['quote'].strip()[:80], severity=sev))
-    order = {'High': 0, 'Medium': 1}
-    return sorted(rows, key=lambda r: (order[r['severity']], -r['bad_chars']))
- 
-# Example with the values of the current Report Style Spec:
-# rows = font_report(paras, {'ING Me', 'Aptos Display', 'Consolas'},
-#                    {'Normal': ('ING Me', 12), 'Heading 1': ('Aptos Display', 20), 'Heading 2': ('Aptos Display', 16),
-#                     'Heading 3': ('ING Me', 14), 'Code': ('Consolas', 9)})
-# for r in rows: print(r)
-# A paragraph row and its section row can describe the same text: report the paragraph row and mention the section share in it.
- 
+REM ==========================================================================
+REM  space_review_02_awr_growth.sql    Oracle 19c - tablespace growth from AWR
+REM ==========================================================================
+REM  LICENSING
+REM    REQUIRES THE ORACLE DIAGNOSTICS PACK.
+REM    Reads DBA_HIST_TBSPC_SPACE_USAGE and DBA_HIST_WR_CONTROL, which are part
+REM    of the Diagnostics Pack. Run only if the database is licensed for it
+REM    (CONTROL_MANAGEMENT_PACK_ACCESS = DIAGNOSTIC or DIAGNOSTIC+TUNING).
+REM    If not licensed, skip this script: space_review_01_main.sql has
+REM    license-free growth signals (S06).
+REM
+REM  SAFETY      READ-ONLY.
+REM  PRIVILEGES  DBA account or SELECT ANY DICTIONARY.
+REM  WHERE       non-CDB: the database. CDB: the PDB under review.
+REM  OUTPUT      space_review_awr_<db>_<container>_<timestamp>.txt
+REM ==========================================================================
+
+DEFINE top_ts = 10
+
+SET ECHO OFF VERIFY OFF FEEDBACK ON HEADING ON TERMOUT ON TIMING ON
+SET LINESIZE 300 PAGESIZE 50000 TRIMSPOOL ON TRIMOUT ON TAB OFF NUMWIDTH 16
+SET SQLBLANKLINES ON
+WHENEVER SQLERROR CONTINUE
+
+ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD';
+ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,';
+
+COLUMN spool_name NEW_VALUE spool_name NOPRINT
+SELECT 'space_review_awr_' || SYS_CONTEXT('USERENV','DB_UNIQUE_NAME') || '_'
+       || REPLACE(SYS_CONTEXT('USERENV','CON_NAME'), '$', '') || '_'
+       || TO_CHAR(SYSDATE, 'YYYYMMDD_HH24MI') || '.txt' spool_name
+FROM dual;
+SPOOL &spool_name
+
+COLUMN tablespace_name FORMAT A26
+COLUMN value           FORMAT A30
+
+PROMPT
+PROMPT ==========================================================================
+PROMPT [A00] Pack access and AWR settings
+PROMPT ==========================================================================
+SELECT value control_management_pack_access
+FROM v$parameter WHERE name = 'control_management_pack_access';
+
+SELECT dbid, snap_interval, retention FROM dba_hist_wr_control;
+
+PROMPT
+PROMPT ==========================================================================
+PROMPT [A01] Tablespace growth over the AWR window (last sample per day)
+PROMPT       days_to_max = (max size - used) / average daily growth
+PROMPT ==========================================================================
+WITH d AS (
+  SELECT h.tablespace_id,
+         TRUNC(TO_DATE(h.rtime, 'MM/DD/YYYY HH24:MI:SS')) day,
+         MAX(h.tablespace_usedsize) KEEP (DENSE_RANK LAST ORDER BY h.snap_id) used_blk,
+         MAX(h.tablespace_size)     KEEP (DENSE_RANK LAST ORDER BY h.snap_id) size_blk,
+         MAX(h.tablespace_maxsize)  KEEP (DENSE_RANK LAST ORDER BY h.snap_id) max_blk
+  FROM dba_hist_tbspc_space_usage h
+  GROUP BY h.tablespace_id, TRUNC(TO_DATE(h.rtime, 'MM/DD/YYYY HH24:MI:SS'))),
+s AS (
+  SELECT tablespace_id, MIN(day) first_day, MAX(day) last_day,
+         MIN(used_blk) KEEP (DENSE_RANK FIRST ORDER BY day) used_first,
+         MAX(used_blk) KEEP (DENSE_RANK LAST  ORDER BY day) used_last,
+         MAX(size_blk) KEEP (DENSE_RANK LAST  ORDER BY day) size_last,
+         MAX(max_blk)  KEEP (DENSE_RANK LAST  ORDER BY day) max_last
+  FROM d
+  GROUP BY tablespace_id),
+r AS (
+  SELECT t.name tablespace_name, ts.block_size, s.*,
+         (s.used_last - s.used_first) / NULLIF(s.last_day - s.first_day, 0) blk_per_day
+  FROM s
+  JOIN v$tablespace t     ON t.ts# = s.tablespace_id
+                         AND t.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))
+  JOIN dba_tablespaces ts ON ts.tablespace_name = t.name)
+SELECT tablespace_name, first_day, last_day,
+       ROUND(used_first * block_size/POWER(1024,3),2)               used_first_gb,
+       ROUND(used_last  * block_size/POWER(1024,3),2)               used_last_gb,
+       ROUND((used_last - used_first) * block_size/POWER(1024,3),2) growth_gb,
+       ROUND(blk_per_day * block_size/POWER(1024,3),3)              gb_per_day,
+       ROUND(size_last * block_size/POWER(1024,3),2)                alloc_gb,
+       ROUND(max_last  * block_size/POWER(1024,3),2)                max_gb,
+       CASE WHEN blk_per_day > 0 THEN ROUND((max_last - used_last) / blk_per_day) END days_to_max
+FROM r
+ORDER BY growth_gb DESC NULLS LAST;
+
+PROMPT
+PROMPT ==========================================================================
+PROMPT [A02] Daily used space for the &top_ts fastest-growing tablespaces
+PROMPT ==========================================================================
+WITH d AS (
+  SELECT h.tablespace_id,
+         TRUNC(TO_DATE(h.rtime, 'MM/DD/YYYY HH24:MI:SS')) day,
+         MAX(h.tablespace_usedsize) KEEP (DENSE_RANK LAST ORDER BY h.snap_id) used_blk,
+         MAX(h.tablespace_size)     KEEP (DENSE_RANK LAST ORDER BY h.snap_id) size_blk
+  FROM dba_hist_tbspc_space_usage h
+  GROUP BY h.tablespace_id, TRUNC(TO_DATE(h.rtime, 'MM/DD/YYYY HH24:MI:SS'))),
+g AS (
+  SELECT tablespace_id,
+         MAX(used_blk) KEEP (DENSE_RANK LAST  ORDER BY day)
+       - MIN(used_blk) KEEP (DENSE_RANK FIRST ORDER BY day) growth_blk
+  FROM d
+  GROUP BY tablespace_id
+  ORDER BY growth_blk DESC
+  FETCH FIRST &top_ts ROWS ONLY)
+SELECT t.name tablespace_name, d.day,
+       ROUND(d.used_blk * ts.block_size/POWER(1024,3),2) used_gb,
+       ROUND((d.used_blk - LAG(d.used_blk) OVER (PARTITION BY d.tablespace_id ORDER BY d.day))
+             * ts.block_size/POWER(1024,3),3)             delta_gb,
+       ROUND(d.size_blk * ts.block_size/POWER(1024,3),2) alloc_gb
+FROM d
+JOIN g                  ON g.tablespace_id = d.tablespace_id
+JOIN v$tablespace t     ON t.ts# = d.tablespace_id
+                       AND t.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))
+JOIN dba_tablespaces ts ON ts.tablespace_name = t.name
+ORDER BY t.name, d.day;
+
+PROMPT
+PROMPT ==========================================================================
+PROMPT  End of space_review_02_awr_growth.sql
+PROMPT ==========================================================================
+SPOOL OFF
+SET TIMING OFF
+PROMPT Output written to &spool_name
